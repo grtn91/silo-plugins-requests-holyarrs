@@ -11,46 +11,55 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWithChecksum: %v", err)
 	}
-	if m.GetPluginId() != "silo.requests.seerr" {
-		t.Fatalf("plugin_id: want silo.requests.seerr got %q", m.GetPluginId())
+	if m.GetPluginId() != "silo.requests.holyarrs" || m.GetPresentation().GetLicenseSpdx() != "AGPL-3.0-only" {
+		t.Fatalf("plugin_id/license: %q %q", m.GetPluginId(), m.GetPresentation().GetLicenseSpdx())
+	}
+	if m.GetPresentation().GetPublisherName() == "Silo Community" {
+		t.Fatal("the plugin is not published by Silo Community yet")
 	}
 	caps := m.GetCapabilities()
-	if len(caps) != 1 {
-		t.Fatalf("want 1 capability, got %d", len(caps))
-	}
-	if caps[0].GetType() != "request_router.v1" || caps[0].GetId() != "seerr" {
-		t.Fatalf("capability: want request_router.v1/seerr got %q/%q", caps[0].GetType(), caps[0].GetId())
+	if len(caps) != 1 || caps[0].GetType() != "request_router.v1" || caps[0].GetId() != "holyarrs" {
+		t.Fatalf("capabilities = %v", caps)
 	}
 	rr := caps[0].GetRequestRouter()
-	if !rr.GetReportsDownloadProgress() {
-		t.Fatalf("request_router.reports_download_progress: want true")
+	// Progress stays off until it is implemented: HolyArrs' ask steps carry
+	// no byte counts, and downloads are not yet correlated with asks.
+	if rr.GetReportsDownloadProgress() {
+		t.Fatal("reports_download_progress must stay false")
 	}
-	// Seerr requests are whole-series ("seasons": "all"), so the plugin must
-	// not receive season-only requests.
+	// Whole-series asks only until season requests are verified.
 	if rr.GetSupportsSeasons() {
-		t.Fatalf("request_router.supports_seasons: want false")
+		t.Fatal("supports_seasons must stay false")
 	}
-
-	// The Radarr/Sonarr server picks are dynamic selects (so Silo's route
-	// editor offers them as per-rule overrides) whose "default" value keeps
-	// Seerr's default server. No option may have an empty value: Silo's
-	// route editor cannot render one.
+	if rr.GetApiKeyOptional() || rr.GetBaseUrlOptional() {
+		t.Fatal("HolyArrs needs a base URL and an API key")
+	}
 	fields := map[string]bool{}
 	for _, f := range caps[0].GetConfigSchema()[0].GetAdminForm().GetFields() {
 		fields[f.GetKey()] = true
-		switch f.GetKey() {
-		case "radarr_server_id", "radarr_4k_server_id", "sonarr_server_id", "sonarr_4k_server_id":
-			if f.GetControl().String() != "ADMIN_FORM_CONTROL_SELECT" || !f.GetDynamicOptions() {
-				t.Fatalf("%s: want a dynamic select, got %v dynamic=%v", f.GetKey(), f.GetControl(), f.GetDynamicOptions())
+		for _, o := range f.GetOptions() {
+			if o.GetValue() == "" {
+				t.Fatalf("%s has an empty option value; Silo's route editor cannot show it", f.GetKey())
 			}
-			if f.GetDefaultValue().GetStringValue() != "default" || len(f.GetOptions()) != 1 || f.GetOptions()[0].GetValue() != "default" {
-				t.Fatalf("%s: want a \"default\" default with one static Seerr default option", f.GetKey())
+		}
+		switch f.GetKey() {
+		case "hd_quality", "fourk_quality":
+			if f.GetControl().String() != "ADMIN_FORM_CONTROL_SELECT" || !f.GetDynamicOptions() {
+				t.Fatalf("%s: want a dynamic select", f.GetKey())
+			}
+		case "auto_approve":
+			if !f.GetDefaultValue().GetBoolValue() {
+				t.Fatal("auto_approve must default on")
+			}
+		case "supports_4k":
+			if f.GetDefaultValue().GetBoolValue() {
+				t.Fatal("supports_4k must default off")
 			}
 		}
 	}
-	for _, key := range []string{"radarr_server_id", "radarr_4k_server_id", "sonarr_server_id", "sonarr_4k_server_id"} {
-		if !fields[key] {
-			t.Fatalf("admin form is missing %s", key)
+	for _, k := range []string{"supports_4k", "auto_approve", "hd_quality", "fourk_quality"} {
+		if !fields[k] {
+			t.Fatalf("admin form is missing %s", k)
 		}
 	}
 }

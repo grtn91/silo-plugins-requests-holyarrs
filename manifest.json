@@ -1,19 +1,19 @@
 {
-  "plugin_id": "silo.requests.seerr",
+  "plugin_id": "silo.requests.holyarrs",
   "version": "0.1.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "presentation": {
-    "display_name": "Seerr Requests",
-    "summary": "Submit Silo movie and series requests through a Seerr-compatible server.",
-    "description_markdown": "Connects Silo to Seerr, including Jellyseerr and Overseerr-compatible deployments. Seerr continues to manage its own Sonarr and Radarr services while the plugin maps Silo request identities, HD and 4K intent, and request status.",
-    "setup_markdown": "Install the plugin and add a Seerr connection in Silo with its base URL and an API key owned by a Seerr administrator or auto-approve user. Choose whether the connection handles 4K and whether requests should be attributed to the API-key owner or mapped to Silo users by email. Optionally, pick which of Seerr's Radarr and Sonarr servers HD and 4K requests go to; Silo request routes can override that choice per rule.",
-    "homepage_url": "https://github.com/seerr-team/seerr",
-    "source_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr",
-    "support_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr/issues",
-    "changelog_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr/releases",
-    "publisher_name": "Silo Community",
-    "publisher_url": "https://github.com/Silo-Community",
+    "display_name": "HolyArrs Requests",
+    "summary": "Submit Silo movie and series requests directly to HolyArrs.",
+    "description_markdown": "Connects Silo to HolyArrs through its native request API. HolyArrs owns search, quality rules, downloads, imports and storage; the plugin forwards Silo-approved requests as HolyArrs requests, approves them for you, and reports their progress back to Silo. No Seerr, Radarr or Sonarr is involved.",
+    "setup_markdown": "In HolyArrs, create a dedicated account with the ask and approve permissions (and ask_four_k for 4K), then create an API key for it with the read and write scopes. In Silo, add a HolyArrs connection with the HolyArrs base URL and that API key. Choose whether this connection handles 4K, whether the plugin approves requests in HolyArrs (Silo stays the approval authority), and which HolyArrs quality HD and 4K requests are asked in.",
+    "homepage_url": "https://github.com/HolyArrs/HolyArrs",
+    "source_url": "https://github.com/grtn91/silo-plugins-requests-holyarrs",
+    "support_url": "https://github.com/grtn91/silo-plugins-requests-holyarrs/issues",
+    "changelog_url": "https://github.com/grtn91/silo-plugins-requests-holyarrs/releases",
+    "publisher_name": "grtn91",
+    "publisher_url": "https://github.com/grtn91",
     "license_spdx": "AGPL-3.0-only"
   },
   "supported_platforms": [
@@ -34,135 +34,71 @@
   "capabilities": [
     {
       "type": "request_router.v1",
-      "id": "seerr",
-      "display_name": "Seerr",
-      "description": "Fulfill content requests through a Seerr (Overseerr/Jellyseerr) instance.",
+      "id": "holyarrs",
+      "display_name": "HolyArrs",
+      "description": "Fulfill content requests through HolyArrs.",
       "request_router": {
-        "reports_download_progress": true
+        "supports_seasons": false,
+        "reports_download_progress": false,
+        "wording": {
+          "step": "HolyArrs",
+          "queued": {
+            "label": "Queued",
+            "detail": "HolyArrs takes it from here."
+          },
+          "downloading": {
+            "label": "Downloading",
+            "detail": "HolyArrs is downloading it."
+          }
+        }
       },
       "config_schema": [
         {
           "key": "connection",
-          "title": "Seerr",
-          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"requester_mode\":{\"type\":\"string\"},\"auto_approve\":{\"type\":\"boolean\"},\"require_mapped_user\":{\"type\":\"boolean\"},\"radarr_server_id\":{\"type\":\"string\"},\"radarr_4k_server_id\":{\"type\":\"string\"},\"sonarr_server_id\":{\"type\":\"string\"},\"sonarr_4k_server_id\":{\"type\":\"string\"}}}",
+          "title": "HolyArrs",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"auto_approve\":{\"type\":\"boolean\"},\"hd_quality\":{\"type\":\"string\"},\"fourk_quality\":{\"type\":\"string\"}}}",
           "admin_form": {
             "submit_label": "Save connection",
             "fields": [
               {
-                "key": "supports_4k",
-                "label": "This Seerr handles 4K requests",
-                "control": "ADMIN_FORM_CONTROL_SWITCH",
-                "default_value": false,
-                "description": "Enable only if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p requests are not sent to this connection."
-              },
-              {
-                "key": "requester_mode",
-                "label": "Attribute requests to",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "admin",
-                "description": "Admin user: all requests come from the API-key owner (auto-approved). Map to Silo users: attribute each request to the Seerr user matching the requester's email (created if missing).",
-                "options": [
-                  {
-                    "value": "admin",
-                    "label": "Admin user (API key owner)"
-                  },
-                  {
-                    "value": "mapped",
-                    "label": "Map to Silo users"
-                  }
-                ]
-              },
-              {
                 "key": "auto_approve",
-                "label": "Auto-approve requests",
+                "label": "Approve requests in HolyArrs",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": true,
-                "description": "Mapped users' requests are auto-approved. Off: they land in Seerr's per-user approval queue.",
-                "show_when": [
-                  {
-                    "field": "requester_mode",
-                    "equals": [
-                      "mapped"
-                    ]
-                  }
-                ]
+                "description": "Silo has already approved the request, so the plugin approves the HolyArrs request when HolyArrs leaves it waiting. Needs the approve permission. Off: HolyArrs admins decide; the HolyArrs account must then not have the auto_approve permission."
               },
               {
-                "key": "require_mapped_user",
-                "label": "Fail the request if the user can't be mapped",
+                "key": "supports_4k",
+                "label": "This HolyArrs handles 4K requests",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": false,
-                "description": "On: a request whose Silo user can't be matched/created on Seerr fails instead of being submitted under the admin.",
-                "show_when": [
+                "description": "Enable only if HolyArrs has 4K set up (4K Pick rules) and the account has the ask_four_k permission. When off, 2160p requests are never sent to this connection, and never downgraded to HD."
+              },
+              {
+                "key": "hd_quality",
+                "label": "HD quality",
+                "control": "ADMIN_FORM_CONTROL_SELECT",
+                "default_value": "standard",
+                "dynamic_options": true,
+                "description": "The HolyArrs quality HD (1080p) requests are asked in. Lists the qualities the API key's account may ask for. Silo request routes can override this per rule.",
+                "options": [
                   {
-                    "field": "requester_mode",
-                    "equals": [
-                      "mapped"
-                    ]
+                    "value": "standard",
+                    "label": "Standard"
                   }
                 ]
               },
               {
-                "key": "radarr_server_id",
-                "label": "Radarr server (movies)",
+                "key": "fourk_quality",
+                "label": "4K quality",
                 "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
+                "default_value": "4k",
                 "dynamic_options": true,
-                "description": "The Seerr Radarr server that HD movie requests go to. Ignored for series. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
+                "description": "The HolyArrs quality 4K (2160p) requests are asked in. Only qualities HolyArrs keeps as a copy of their own are listed. Silo request routes can override this per rule.",
                 "options": [
                   {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ]
-              },
-              {
-                "key": "radarr_4k_server_id",
-                "label": "Radarr 4K server (movies)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr 4K Radarr server that 4K movie requests go to. Ignored for series. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ],
-                "show_when": [
-                  {
-                    "field": "supports_4k",
-                    "equals": [
-                      "true"
-                    ]
-                  }
-                ]
-              },
-              {
-                "key": "sonarr_server_id",
-                "label": "Sonarr server (series)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr Sonarr server that HD series requests go to. Ignored for movies. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ]
-              },
-              {
-                "key": "sonarr_4k_server_id",
-                "label": "Sonarr 4K server (series)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr 4K Sonarr server that 4K series requests go to. Ignored for movies. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
+                    "value": "4k",
+                    "label": "4K"
                   }
                 ],
                 "show_when": [
@@ -177,26 +113,20 @@
             ],
             "sections": [
               {
-                "key": "connection",
-                "title": "Seerr",
+                "key": "requests",
+                "title": "Request settings",
                 "field_keys": [
-                  "supports_4k",
-                  "requester_mode",
                   "auto_approve",
-                  "require_mapped_user"
+                  "supports_4k"
                 ]
               },
               {
-                "key": "servers",
-                "title": "Radarr and Sonarr servers",
-                "description": "Pick which of Seerr's Radarr and Sonarr servers each request goes to. Radarr fields apply to movies and Sonarr fields to series; leave a field on Seerr default to keep Seerr's own choice. In a Silo routing rule, set only the fields for that rule's media type.",
-                "collapsible": true,
-                "collapsed_default": true,
+                "key": "qualities",
+                "title": "Quality mapping",
+                "description": "Which HolyArrs quality each Silo tier is asked in. HD and 4K requests become separate HolyArrs requests.",
                 "field_keys": [
-                  "radarr_server_id",
-                  "radarr_4k_server_id",
-                  "sonarr_server_id",
-                  "sonarr_4k_server_id"
+                  "hd_quality",
+                  "fourk_quality"
                 ]
               }
             ]

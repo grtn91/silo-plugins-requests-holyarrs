@@ -1,5 +1,5 @@
-// Command silo-plugins-requests-seerr implements the Silo request_router.v1
-// capability backed by a Seerr (Overseerr/Jellyseerr) instance.
+// Command silo-plugins-requests-holyarrs implements the Silo
+// request_router.v1 capability backed by HolyArrs' native request API.
 package main
 
 import (
@@ -7,7 +7,7 @@ import (
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
+	"github.com/grtn91/silo-plugins-requests-holyarrs/internal/router"
 )
 
 var version string
