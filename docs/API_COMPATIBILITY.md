@@ -1,0 +1,129 @@
+# API compatibility
+
+What the plugin relies on, where it was verified, and what it deliberately does
+not use. HolyArrs' source is the source of truth where its OpenAPI document is
+incomplete.
+
+## Verified against
+
+| Component | Version / commit |
+| --- | --- |
+| HolyArrs | release 1.3.27 merge-back, `e1ad12bd64927a9a381a6673d559e6842ad27d94` |
+| Silo Plugin SDK | `v0.40.0` (`e768ee6f7e1c563bd186a999dcfde7b21c26b617`), the version Silo Server `main` pins |
+| Silo Server (host behaviour) | `a55887d319d5c4b4dbe60ef228cc435ab18deeaa` |
+| Reference plugin | silo-plugins-requests-seerr `4e96f9a83a009f3a6cc4b988dcc30f115805b73f` (SDK v0.19.0) |
+
+The SDK was raised from the reference plugin's v0.19.0 to v0.40.0 to match the
+host and to use per-target `RequestStatusWording` (added in SDK v0.20.0). The plugin uses
+no other post-v0.19 feature.
+
+## HolyArrs
+
+All paths are under the configured base URL. Every call sends `X-Api-Key` and
+`Accept: application/json` (the SDK `httpclient`); writes send
+`Content-Type: application/json`. Errors are `{"error": "..."}`
+(`core/webserver/respond.go` `Fail`).
+
+| Call | Scope | Permission | Source | Used for |
+| --- | --- | --- | --- | --- |
+| `GET /api/v1/auth/me` | read | signed in | `accounts/signin.go` `me` | TestConnection; confirming a 404 means deletion |
+| `GET /api/v1/asks/limit` | read | `ask` | `requests/routes_asks.go` `askLimit` | quality options and validation |
+| `POST /api/v1/asks` | write | `ask` | `routes_asks.go` `makeAsk`, `ask.go`, `ask_shows.go` | Fulfill |
+| `GET /api/v1/asks?kind=&limit=&offset=` | read | signed in | `routes_asks.go` `listAsks` | reconciling ambiguous outcomes |
+| `GET /api/v1/asks/{id}` | read | signed in | `routes_asks.go` `getAsk` | CheckStatus |
+| `POST /api/v1/asks/{id}/approve` | write | `approve` | `routes_asks.go` `approveAsk`, `approve.go` | approval |
+
+Permissions are from `accounts/scopes.go` (`RoutePerms`), scopes from
+`accounts/scope_routes.go` and `core/webserver/caller.go`.
+
+Not used: `GET /api/v1/settings/asks` (needs the `settings` permission; the
+plugin needs nothing from it that `/asks/limit` does not give, and least
+privilege wins), `GET /api/v1/asks/{id}/parts`, `GET /api/v1/downloads`
+(`manage_library`) and `GET /api/v1/downloads/view` (progress is not
+implemented yet).
+
+### `/auth/me`
+
+`{"id", "name", "via", "role", "perms": [effective permissions], ...}`. The
+plugin accepts only `id > 0` and `via == "api_key"`: an HTML login page, a
+proxy page, malformed JSON, an anonymous identity or a local-network session
+(`via: "local_network"`, the key was not what let the call in) all fail.
+
+### `POST /api/v1/asks`
+
+Body sent: `{"id": "tmdb:693134", "kind": "movie"|"show", "quality": "<line>", "follow": false}`.
+
+- Movies accept only `tmdb:`; shows accept `tmdb:`, `tvdb:`, `tvmaze:`,
+  `imdb:`. The plugin sends Silo's `tmdb`, else `tvdb`, else `imdb` (`tt…`).
+- `quality: "4k"` is the same as `four_k: true` (`makeAsk`).
+- Omitting `seasons` asks for the whole show.
+- 201: new ask. 200: an open ask was reused, with `joined` (the account was
+  added) or `already` (the account had asked). Body:
+  `{"ask": View, "joined": bool, "already": bool}`.
+- Open-ask reuse (`ask.go` `askSQL`, `ask_shows.go` `openShowAsks`): same kind,
+  title and line; lines on the main copy share one open ask, so a joined ask's
+  `quality` can be another main-copy line. 4K and other lines kept as their
+  own copy never share.
+- 409 with `{"error", "title_id", "ready", "server"?}`: the title (that copy)
+  is already in HolyArrs' library (`InLibraryError`). `ready` means a file is
+  there; `server` names a media server that holds it. No ask is created.
+- 409 without `title_id`: already decided, asked again, quality taken, part
+  switched off, album errors (`askError`).
+- 429 with `Retry-After`: weekly limit; an account with `approve` has none.
+- An account with `auto_approve` (and `auto_approve_four_k` for 4K) has its
+  ask approved inside the call (`ask.go` `autoApproves`), with default options.
+
+### `GET /api/v1/asks/{id}` — `View` (`requests/views.go`)
+
+Fields read: `id`, `kind`, `tmdb_id`, `ref`, `four_k`, `quality`, `state`
+(`asked|approved|turned_down|available`), `title_id`, `step` (`kind`:
+`searching|downloading|importing|waiting_on_admin|waiting|not_out|not_kept`,
+`text` for approvers only), `problem`, `adding`, `mine`. HolyArrs shows an
+approved ask as Failed when `!adding && (title_id == null || problem != "")`
+(`remove.go` `Failed`). 404 means gone, or not visible to an account that
+neither asked nor approves.
+
+### `POST /api/v1/asks/{id}/approve`
+
+Body `{}` (HolyArrs' request settings decide folder and pick rules). Accepts
+asks in `asked` **and `turned_down`** (`approve.go` `decideAsk`), so the plugin
+only approves asks it saw in `asked`. 409 `ErrNotOpen`: decided first by
+someone else. 503 `ErrNotAddedSlow`: the metadata server was slow; the ask is
+back to `asked` and should be approved again. The approval may turn the ask
+down instead when the title streams on the owner's services (`notice` in the
+answer). Adding the title continues server-side after the caller disconnects
+(`context.WithoutCancel`), for up to two minutes.
+
+## Silo SDK / host
+
+- Statuses: `queued | downloading | completed | failed`. `completed` and
+  `failed` are final for the host (`silo-server/internal/requests/service.go`
+  `applyTargetStatuses`); a failed target can be retried by an admin, which
+  calls Fulfill again.
+- Qualities: the host sends `1080p` and `2160p` with `is4k`.
+- External ids: `tmdb` (number), `tvdb` (number), `imdb` (`tt…`).
+- A target may carry no external id; CheckStatus then cannot report on it,
+  and the host's presence backstop completes it when the media arrives.
+- Request router RPCs are bounded by the host at 60 s
+  (`DefaultRequestRouterTimeout`); the plugin budgets writes to at most two
+  thirds of what is left so a reconcile can follow a lost answer.
+- `RequestStatusWording`: label ≤ 24, detail ≤ 140 characters, one line; the
+  tests check every wording with the SDK's own validator.
+
+## Upstream changes
+
+None are required for the MVP. Two would enable later phases:
+
+1. **Delegated user attribution (HolyArrs).** HolyArrs attributes plugin
+   requests to people only for plugins it launches itself, through in-memory
+   `hap_` tokens (`accounts/plugin_tokens.go`, `HOLYARRS_PLUGIN_TOKEN`) and the
+   `X-Holyarrs-For-User` header for people who linked that plugin
+   (`accounts/plugin_links.go`). An outside service such as Silo has no way to
+   obtain such a token. A backwards-compatible option would be an API-key
+   capability to act for linked people, reusing the existing link codes and
+   `RoutePerms` checks. An upstream issue would be needed; none was opened.
+2. **Progress (optional).** `GET /api/v1/downloads/view` is readable with
+   `ask` alone but correlating a download with an ask means joining slots,
+   items, versions and seasons the response may not expose. A per-ask
+   download summary (bytes total/left, ETA) on the ask view would make this
+   exact. Needs investigation before any issue.
