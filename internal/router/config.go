@@ -1,136 +1,167 @@
 package router
 
 import (
+	"errors"
 	"fmt"
-	"math"
-	"strconv"
+	"net/url"
 	"strings"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
+	"github.com/grtn91/silo-plugins-requests-holyarrs/internal/holyarrs"
 )
 
-// Server-selection config keys. Each names the Seerr Radarr/Sonarr server one
-// (media type, quality tier) goes to; unset or empty leaves Seerr's default
-// server for that tier. A Silo route can override any of them per tier.
+// Config keys (manifest config_schema / admin_form).
 const (
-	keyRadarrServer   = "radarr_server_id"
-	keyRadarr4KServer = "radarr_4k_server_id"
-	keySonarrServer   = "sonarr_server_id"
-	keySonarr4KServer = "sonarr_4k_server_id"
+	keySupports4K   = "supports_4k"
+	keyAutoApprove  = "auto_approve"
+	keyHDQuality    = "hd_quality"
+	keyFourKQuality = "fourk_quality"
 )
 
-// serverDefault is the select value for "Seerr default": send no serverId and
-// let Seerr use its default server for the tier. It is not empty because
-// Silo's route editor cannot show a select option whose value is empty.
-const serverDefault = "default"
-
-// serverField describes one server-selection key: which Seerr service kind it
-// picks from and which tier it serves.
-type serverField struct {
-	Key  string
-	Kind string // seerr.ServiceRadarr | seerr.ServiceSonarr
-	Is4K bool
-}
-
-// serverFields lists every server-selection key, in form order.
-var serverFields = []serverField{
-	{keyRadarrServer, seerr.ServiceRadarr, false},
-	{keyRadarr4KServer, seerr.ServiceRadarr, true},
-	{keySonarrServer, seerr.ServiceSonarr, false},
-	{keySonarr4KServer, seerr.ServiceSonarr, true},
-}
-
-// serverFieldFor returns the server-selection key for a Seerr media type
-// ("movie" | "tv") and tier.
-func serverFieldFor(mediaType string, is4k bool) serverField {
-	kind := seerr.ServiceRadarr
-	if mediaType == "tv" {
-		kind = seerr.ServiceSonarr
-	}
-	for _, f := range serverFields {
-		if f.Kind == kind && f.Is4K == is4k {
-			return f
-		}
-	}
-	panic("unreachable: every kind/tier pair has a server field")
-}
-
-// Connection is the per-call Seerr connection: base URL + API key (host chrome)
-// plus plugin_config fields.
+// Connection is the per-call HolyArrs connection: base URL and API key (host
+// chrome) plus the plugin_config fields. A Silo request route can override
+// any plugin_config field per rule; the host sends the merged config.
 type Connection struct {
 	ID         string
 	BaseURL    string
 	APIKey     string
 	Supports4K bool
+	// AutoApprove approves the HolyArrs ask when HolyArrs left it waiting:
+	// Silo has already approved the request.
+	AutoApprove bool
+	// HDQuality and FourKQuality are the HolyArrs quality line ids HD and
+	// 4K targets are asked in.
+	HDQuality    string
+	FourKQuality string
 
-	Mapped            bool // requester_mode == "mapped"
-	RequireMappedUser bool // mapped + can't map -> fail the request (else admin fallback)
-	AutoApprove       bool // grant AUTO_APPROVE(+4K) to mapped users
-
-	// Servers holds the raw server-selection values, keyed by config key.
-	// Absent or empty means Seerr's default server for that tier.
-	Servers map[string]any
+	// fieldErrs holds config values that are present but malformed.
+	fieldErrs map[string]string
 }
 
-// connectionFromRouter parses a host-supplied RouterConnection. base_url and
-// api_key are chrome; the remaining fields come from the config struct.
+// connectionFromRouter parses a host-supplied RouterConnection. Absent fields
+// take the manifest defaults (auto_approve on, standard and 4k lines), so a
+// connection saved before a field existed behaves as the form shows it.
 func connectionFromRouter(c *pluginv1.RouterConnection) Connection {
 	conn := Connection{
-		ID:      c.GetId(),
-		BaseURL: c.GetBaseUrl(),
-		APIKey:  c.GetApiKey(),
-		Servers: map[string]any{},
+		ID:           c.GetId(),
+		BaseURL:      strings.TrimSpace(c.GetBaseUrl()),
+		APIKey:       c.GetApiKey(),
+		AutoApprove:  true,
+		HDQuality:    holyarrs.QualityStandard,
+		FourKQuality: holyarrs.QualityFourK,
+		fieldErrs:    map[string]string{},
 	}
-	if cfg := c.GetConfig(); cfg != nil {
-		m := cfg.AsMap()
-		if v, ok := m["supports_4k"].(bool); ok {
-			conn.Supports4K = v
-		}
-		if v, ok := m["requester_mode"].(string); ok {
-			conn.Mapped = v == "mapped"
-		}
-		conn.RequireMappedUser, _ = m["require_mapped_user"].(bool)
-		conn.AutoApprove, _ = m["auto_approve"].(bool)
-		for _, f := range serverFields {
-			if v, ok := m[f.Key]; ok {
-				conn.Servers[f.Key] = v
-			}
-		}
+	cfg := c.GetConfig()
+	if cfg == nil {
+		return conn
 	}
+	m := cfg.AsMap()
+	conn.Supports4K = boolField(m, keySupports4K, false, conn.fieldErrs)
+	conn.AutoApprove = boolField(m, keyAutoApprove, true, conn.fieldErrs)
+	conn.HDQuality = qualityField(m, keyHDQuality, holyarrs.QualityStandard, conn.fieldErrs)
+	conn.FourKQuality = qualityField(m, keyFourKQuality, holyarrs.QualityFourK, conn.fieldErrs)
 	return conn
 }
 
-// ServerID returns the Seerr server id configured under key: nil when unset,
-// empty or "default" (use Seerr's default), or an error when the value is not
-// a whole number of 0 or more. The admin form stores select values as
-// strings; a number is accepted too, for configs written through the API.
-func (c Connection) ServerID(key string) (*int, error) {
-	return parseServerID(c.Servers[key])
+// boolField reads a switch. The admin form stores booleans; "true"/"false"
+// strings are accepted for configs written through the API.
+func boolField(m map[string]any, key string, def bool, errs map[string]string) bool {
+	switch v := m[key].(type) {
+	case nil:
+		return def
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true":
+			return true
+		case "false":
+			return false
+		case "":
+			return def
+		}
+	}
+	errs[key] = fmt.Sprintf("%s must be true or false", key)
+	return def
 }
 
-func parseServerID(v any) (*int, error) {
-	switch x := v.(type) {
+// qualityField reads a quality line id. Empty keeps the default.
+func qualityField(m map[string]any, key, def string, errs map[string]string) string {
+	switch v := m[key].(type) {
 	case nil:
-		return nil, nil
+		return def
 	case string:
-		s := strings.TrimSpace(x)
-		if s == "" || strings.EqualFold(s, serverDefault) {
-			return nil, nil
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return def
 		}
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
-			return nil, fmt.Errorf("%q is not a Seerr server id", x)
+		if !validQualityID(s) {
+			errs[key] = fmt.Sprintf("%s: %q is not a HolyArrs quality id (standard, 4k or own-…)", key, s)
+			return def
 		}
-		return &n, nil
-	case float64:
-		if x < 0 || x != math.Trunc(x) || x > math.MaxInt32 {
-			return nil, fmt.Errorf("%v is not a Seerr server id", x)
-		}
-		n := int(x)
-		return &n, nil
-	default:
-		return nil, fmt.Errorf("%v is not a Seerr server id", x)
+		return s
 	}
+	errs[key] = fmt.Sprintf("%s must be a HolyArrs quality id", key)
+	return def
+}
+
+// validQualityID accepts HolyArrs' line ids: the built-in standard and 4k,
+// and own- with 1 to 20 lowercase letters or digits (requests.ownLine).
+func validQualityID(id string) bool {
+	if id == holyarrs.QualityStandard || id == holyarrs.QualityFourK {
+		return true
+	}
+	rest, ok := strings.CutPrefix(id, holyarrs.OwnQualityPrefix)
+	if !ok || rest == "" || len(rest) > 20 {
+		return false
+	}
+	for _, c := range rest {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// QualityFor returns the HolyArrs line a Silo tier is asked in.
+func (c Connection) QualityFor(is4k bool) string {
+	if is4k {
+		return c.FourKQuality
+	}
+	return c.HDQuality
+}
+
+// FieldErrors checks the config on its own, without HolyArrs: malformed
+// values, and lines that cannot serve their tier. The 4K line must be a copy
+// kept apart from the main one (4k or an owner line), and the HD line must not
+// be the 4K line, or HD and 4K requests would land on the same copy.
+func (c Connection) FieldErrors() map[string]string {
+	out := map[string]string{}
+	for k, v := range c.fieldErrs {
+		out[k] = v
+	}
+	if _, bad := out[keyHDQuality]; !bad && c.HDQuality == holyarrs.QualityFourK {
+		out[keyHDQuality] = "hd_quality cannot be the 4K line; pick the line HD requests are asked in"
+	}
+	if _, bad := out[keyFourKQuality]; !bad && c.Supports4K && c.FourKQuality == holyarrs.QualityStandard {
+		out[keyFourKQuality] = "fourk_quality cannot be the standard line: 4K requests would be asked as the main HD copy"
+	}
+	if _, bad := out[keyFourKQuality]; !bad && c.Supports4K && c.FourKQuality == c.HDQuality {
+		out[keyFourKQuality] = "fourk_quality must differ from hd_quality"
+	}
+	return out
+}
+
+// errBaseURL is the reason a base URL is unusable.
+var errBaseURL = errors.New("base URL must be an http:// or https:// address without credentials, query or fragment")
+
+// checkBaseURL validates the connection's base URL: http or https, a host,
+// and no user info, query or fragment (credentials go in the API key field).
+func checkBaseURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errBaseURL
+	}
+	return nil
 }

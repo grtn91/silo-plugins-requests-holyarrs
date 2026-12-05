@@ -1,22 +1,23 @@
-// Package router implements the request_router.v1 RPCs over a Seerr
-// (Overseerr/Jellyseerr) backend. The Server holds no state and stores no
-// credentials; every call carries its own connections.
+// Package router implements the request_router.v1 RPCs over HolyArrs' native
+// request ("ask") API. The Server holds no state and stores no credentials;
+// every call carries its own connections.
 package router
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
+	"github.com/grtn91/silo-plugins-requests-holyarrs/internal/holyarrs"
 )
 
 // Server implements the request_router.v1 RPCs. It is stateless.
@@ -27,317 +28,513 @@ type Server struct {
 // New returns a ready-to-serve request router.
 func New() *Server { return &Server{} }
 
-// mediaTypeAndID translates the Silo descriptor into Seerr's mediaType + TMDB
-// id. Seerr uses "tv" for series and identifies media by TMDB id only.
-func mediaTypeAndID(d *pluginv1.RequestDescriptor) (mediaType string, tmdbID int, err error) {
-	mediaType = "movie"
-	if d.GetMediaType() == "series" {
-		mediaType = "tv"
-	}
-	raw := d.GetExternalIds()["tmdb"]
-	tmdbID, convErr := strconv.Atoi(raw)
-	if raw == "" || convErr != nil || tmdbID <= 0 {
-		return "", 0, errors.New("request has no TMDB id; Seerr requires a TMDB id")
-	}
-	return mediaType, tmdbID, nil
+// title is the HolyArrs identity of a Silo request.
+type title struct {
+	kind  string         // holyarrs.KindMovie | holyarrs.KindShow
+	id    string         // the id sent to HolyArrs, e.g. tmdb:693134
+	match holyarrs.Match // how to recognise its asks (Quality unset)
 }
 
-// userPermissions builds a created Seerr user's Overseerr permission bitfield:
-// everyone may request 1080p; REQUEST_4K when the request carries a 4K quality
-// (host-decided per the requester's max quality / global force-dual);
-// AUTO_APPROVE(+4K) when the connection auto-approves.
-func userPermissions(conn Connection, requestHas4K bool) int {
-	bits := seerr.PermRequest
-	if requestHas4K {
-		bits |= seerr.PermRequest4K
+var (
+	digits = regexp.MustCompile(`^[1-9][0-9]{0,11}$`)
+	imdbID = regexp.MustCompile(`^tt[0-9]{1,12}$`)
+)
+
+// titleOf translates the Silo descriptor. Movies need a TMDB id (HolyArrs asks
+// for movies by TMDB only). Series prefer TMDB and fall back to TVDB, then
+// IMDb, all of which HolyArrs accepts for shows and Silo sends with the same
+// meaning ("tvdb" a TVDB series id, "imdb" a tt-prefixed IMDb id).
+func titleOf(d *pluginv1.RequestDescriptor) (title, error) {
+	ids := d.GetExternalIds()
+	tmdb := strings.TrimSpace(ids["tmdb"])
+	if !digits.MatchString(tmdb) {
+		tmdb = ""
 	}
-	if conn.AutoApprove {
-		bits |= seerr.PermAutoApprove
-		if requestHas4K {
-			bits |= seerr.PermAutoApprove4K
+	switch d.GetMediaType() {
+	case "movie":
+		if tmdb == "" {
+			return title{}, errors.New("request has no TMDB id; HolyArrs asks for movies by TMDB id")
 		}
+		ref := "tmdb:" + tmdb
+		return title{kind: holyarrs.KindMovie, id: ref, match: holyarrs.Match{Kind: holyarrs.KindMovie, TMDBID: tmdb, Refs: []string{ref}}}, nil
+	case "series":
+		var refs []string
+		if tmdb != "" {
+			refs = append(refs, "tmdb:"+tmdb)
+		}
+		if v := strings.TrimSpace(ids["tvdb"]); digits.MatchString(v) {
+			refs = append(refs, "tvdb:"+v)
+		}
+		if v := strings.TrimSpace(ids["imdb"]); imdbID.MatchString(v) {
+			refs = append(refs, "imdb:"+v)
+		}
+		if len(refs) == 0 {
+			return title{}, errors.New("request has no TMDB, TVDB or IMDb id for HolyArrs to find the series by")
+		}
+		return title{kind: holyarrs.KindShow, id: refs[0], match: holyarrs.Match{Kind: holyarrs.KindShow, TMDBID: tmdb, Refs: refs}}, nil
 	}
-	return bits
+	return title{}, fmt.Errorf("HolyArrs requests support movies and series, not %q", d.GetMediaType())
 }
 
-// resolveRequesterUserID returns the Seerr user id to attribute the request to.
-// mapFailed is true only in mapped mode when no user could be resolved/created
-// (missing email or a lookup/create error); the caller decides whether that means
-// admin fallback (userID 0) or a hard request failure. Resolved once per request
-// against the first connection's Seerr.
-func resolveRequesterUserID(ctx context.Context, client *httpclient.Client, conn Connection, email string, requestHas4K bool) (userID int, mapFailed bool) {
-	if !conn.Mapped {
-		return 0, false
+// Time budgets. The host bounds each router RPC (60 seconds today); a write
+// gets at most two thirds of what is left so a reconcile can still run when
+// the write's answer is lost.
+const (
+	maxWrite = 45 * time.Second
+	maxRead  = 10 * time.Second
+)
+
+func budget(ctx context.Context, most time.Duration, share float64) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return min(most, time.Duration(float64(time.Until(deadline))*share))
 	}
-	if strings.TrimSpace(email) == "" {
-		return 0, true
-	}
-	user, err := seerr.FindUserByEmail(ctx, client, email)
-	if err != nil {
-		log.Printf("seerr: user lookup failed for %q: %v", email, err)
-		return 0, true
-	}
-	if user != nil {
-		return user.ID, false
-	}
-	created, err := seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
-	if err != nil {
-		log.Printf("seerr: user create failed for %q: %v", email, err)
-		return 0, true
-	}
-	return created.ID, false
+	return most
 }
 
-// Fulfill submits one Seerr request per requested quality (is4k from the tier),
-// returning one FulfillmentTarget each. Per-target containment: one failing
-// quality/connection never aborts the others.
+func withBudget(ctx context.Context, most time.Duration, share float64) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, budget(ctx, most, share))
+}
+
+// Fulfill asks HolyArrs for the title once per (connection, quality) and
+// returns one target each. Targets run concurrently and are contained: one
+// failing quality or connection never affects the others.
 func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pluginv1.FulfillResponse, error) {
-	d := req.GetRequest()
-	mediaType, tmdbID, idErr := mediaTypeAndID(d)
-	if idErr != nil {
+	t, err := titleOf(req.GetRequest())
+	if err != nil {
 		// One request-level failure, not N identical per-target failures.
-		return &pluginv1.FulfillResponse{Message: idErr.Error()}, nil
+		return &pluginv1.FulfillResponse{Message: err.Error()}, nil
 	}
-
-	requestHas4K := false
-	for _, q := range req.GetQualities() {
-		if q.GetIs4K() {
-			requestHas4K = true
-			break
-		}
+	type job struct {
+		conn Connection
+		q    *pluginv1.RequestedQuality
 	}
-
-	userID := 0
-	if len(req.GetConnections()) > 0 {
-		first := connectionFromRouter(req.GetConnections()[0])
-		fc := httpclient.New(first.BaseURL, first.APIKey, nil)
-		id, mapFailed := resolveRequesterUserID(ctx, fc, first, d.GetRequesterEmail(), requestHas4K)
-		if mapFailed && first.RequireMappedUser {
-			return &pluginv1.FulfillResponse{Message: fmt.Sprintf("could not map requester %q to a Seerr user", d.GetRequesterEmail())}, nil
-		}
-		userID = id
-	}
-
-	var targets []*pluginv1.FulfillmentTarget
+	var jobs []job
 	for _, c := range req.GetConnections() {
 		conn := connectionFromRouter(c)
-		client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
-		servers := newServerLister(client)
 		for _, q := range req.GetQualities() {
-			is4k := q.GetIs4K()
-			if is4k && !conn.Supports4K {
-				continue // this connection does not fulfill 4K
+			if q.GetIs4K() && !conn.Supports4K {
+				continue // this connection does not take 4K; never fall back to HD
 			}
-			serverID, err := resolveServer(ctx, servers, conn, mediaType, is4k)
-			if err != nil {
-				// Never fall back to Seerr's default server: the admin chose
-				// a server, and sending elsewhere would hide the mistake.
-				targets = append(targets, &pluginv1.FulfillmentTarget{
-					Quality: q.GetId(), ConnectionId: conn.ID, Status: "failed", Message: err.Error(),
-				})
-				continue
-			}
-			targets = append(targets, s.fulfillOne(ctx, client, conn.ID, q.GetId(), mediaType, tmdbID, is4k, userID, serverID))
+			jobs = append(jobs, job{conn, q})
 		}
 	}
-	if len(targets) == 0 {
-		return &pluginv1.FulfillResponse{Message: "no Seerr connection fulfills the requested quality"}, nil
+	if len(jobs) == 0 {
+		return &pluginv1.FulfillResponse{Message: "no HolyArrs connection handles the requested qualities"}, nil
 	}
+	targets := make([]*pluginv1.FulfillmentTarget, len(jobs))
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Go(func() {
+			targets[i] = fulfillOne(ctx, j.conn, j.q, t)
+		})
+	}
+	wg.Wait()
 	return &pluginv1.FulfillResponse{Targets: targets}, nil
 }
 
-// fulfillOne submits a single (connection, quality) target.
-// serverID is nil for Seerr's default server for the tier.
-func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, connID, quality, mediaType string, tmdbID int, is4k bool, userID int, serverID *int) *pluginv1.FulfillmentTarget {
-	t := &pluginv1.FulfillmentTarget{Quality: quality, ConnectionId: connID}
-	body := seerr.CreateRequestBody{MediaType: mediaType, MediaID: tmdbID, Is4K: is4k, ServerID: serverID}
-	if mediaType == "tv" {
-		body.Seasons = "all"
+// fulfillOne submits one (connection, quality) target.
+func fulfillOne(ctx context.Context, conn Connection, q *pluginv1.RequestedQuality, t title) *pluginv1.FulfillmentTarget {
+	target := &pluginv1.FulfillmentTarget{Quality: q.GetId(), ConnectionId: conn.ID}
+	fail := func(msg string) *pluginv1.FulfillmentTarget {
+		target.Status = holyarrs.SiloFailed
+		target.Message = msg
+		return target
 	}
-	if userID > 0 {
-		body.UserID = userID
+	if errs := conn.FieldErrors(); len(errs) > 0 {
+		return fail(joinFieldErrors(errs))
 	}
+	if err := checkBaseURL(conn.BaseURL); err != nil {
+		return fail(err.Error())
+	}
+	if strings.TrimSpace(conn.APIKey) == "" {
+		return fail("the connection has no API key")
+	}
+	client := holyarrs.New(conn.BaseURL, conn.APIKey)
+	line := conn.QualityFor(q.GetIs4K())
+	m := t.match
+	m.Quality = line
 
-	created, err := seerr.CreateRequest(ctx, client, body)
-	se, isStatusError := errors.AsType[*httpclient.StatusError](err)
+	cctx, cancel := withBudget(ctx, maxWrite, 2.0/3)
+	res, err := client.CreateAsk(cctx, holyarrs.AskBody{ID: t.id, Kind: t.kind, Quality: line, Follow: false})
+	cancel()
+
+	var ask *holyarrs.Ask
+	var notes []string
 	switch {
-	case err == nil && created.ID > 0:
-		t.Status = "queued"
-		t.ExternalId = itoa(created.ID)
-		t.ExternalStatus = itoa(created.MediaStatus())
-	case err == nil:
-		// 2xx but no usable id (empty body): recover the existing request,
-		// the same way the duplicate path does. Never emit a queued target
-		// with a zero external id.
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, false, serverID)
-	case isStatusError && se.StatusCode == http.StatusConflict:
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, true, serverID)
-	default:
-		t.Status = "failed"
-		t.Message = err.Error()
-	}
-	return t
-}
-
-// recoverExisting resolves an existing Seerr request id for the title,
-// used when a create returned no usable id (empty body) or 409
-// duplicate. duplicate selects the wording. On no match the target fails with a
-// clear message rather than queuing with a zero external id.
-func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, mediaType string, tmdbID int, is4k, duplicate bool, serverID *int) {
-	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID); ferr == nil && found != nil {
-		t.Status = "queued"
-		t.ExternalId = itoa(found.ID)
-		t.ExternalStatus = itoa(found.MediaStatus())
-		if duplicate {
-			t.Message = "already requested in Seerr"
-		} else {
-			t.Message = "created in Seerr"
+	case err == nil && res.Ask.ID > 0:
+		if !askFits(res, m) {
+			return fail(fmt.Sprintf("HolyArrs answered with request %d, which is not for this title in the %q quality", res.Ask.ID, line))
 		}
-		return
+		ask = &res.Ask
+		if res.Joined || res.Already {
+			notes = append(notes, "joined an existing HolyArrs request")
+		}
+	case err == nil:
+		// 2xx without an ask id: find what HolyArrs made rather than
+		// queue a target that cannot be tracked.
+		found, ferr := client.FindExistingAsk(ctx, m)
+		if ferr != nil {
+			return fail("HolyArrs accepted the request but returned no request id, and no matching request could be found")
+		}
+		ask = found
+	default:
+		code, body, isStatus := holyarrs.ParseError(err)
+		switch {
+		case isStatus && code == http.StatusConflict && body.InLibrary:
+			if body.Ready {
+				// Nothing to get, so HolyArrs made no ask: report it done
+				// without an id rather than invent one.
+				target.Status = holyarrs.SiloCompleted
+				target.ExternalStatus = holyarrs.StateAvailable
+				target.Message = "already in HolyArrs' library"
+				if body.Server != "" {
+					target.Message = "already available on a media server HolyArrs knows"
+				}
+				return target
+			}
+			found, ferr := client.FindExistingAsk(ctx, m)
+			if ferr != nil {
+				// HolyArrs is already getting the title for its library
+				// outside any ask. There is no request id to track; Silo's
+				// library presence check completes the target once the
+				// media arrives.
+				target.Status = holyarrs.SiloQueued
+				target.ExternalStatus = "in_library"
+				target.Message = "HolyArrs already has this title in its library and is getting it; no HolyArrs request tracks it, so Silo completes it when the media reaches Silo's library"
+				return target
+			}
+			ask = found
+		case isStatus && code == http.StatusConflict:
+			// A conflict is not automatically a duplicate: reuse only an
+			// open or available ask for exactly this title and quality.
+			found, ferr := client.FindExistingAsk(ctx, m)
+			if ferr != nil {
+				return fail(holyarrs.Describe(err))
+			}
+			ask = found
+			notes = append(notes, "reused existing HolyArrs request")
+		case holyarrs.IsAmbiguous(err):
+			found, ferr := client.FindExistingAsk(ctx, m)
+			if ferr != nil {
+				return fail(holyarrs.Describe(err) + "; retrying is safe: HolyArrs joins an existing request instead of making another")
+			}
+			ask = found
+			notes = append(notes, "recovered after an unclear answer from HolyArrs")
+		default:
+			return fail(holyarrs.Describe(err))
+		}
 	}
-	t.Status = "failed"
-	if serverID != nil {
-		t.Message = fmt.Sprintf("could not find the Seerr request on selected server id %d; an existing request may use a different or unspecified server", *serverID)
-	} else if duplicate {
-		t.Message = "already requested in Seerr but its request id could not be resolved"
-	} else {
-		t.Message = "request created in Seerr but its id could not be resolved"
+
+	if ask.State == holyarrs.StateAsked && conn.AutoApprove {
+		var note string
+		ask, note = approve(ctx, client, ask)
+		if note != "" {
+			notes = append(notes, note)
+		}
 	}
+	mapped := holyarrs.MapStatus(ask)
+	target.ExternalId = strconv.FormatInt(ask.ID, 10)
+	target.Status = mapped.Status
+	target.ExternalStatus = mapped.External
+	target.Message = joinMessages(append(notes, mapped.Message)...)
+	target.Wording = wording(mapped)
+	return target
 }
 
-func itoa(n int) string { return strconv.Itoa(n) }
+// askFits validates the ask HolyArrs returned for a create: the same kind and
+// title, and the requested copy. HolyArrs lets lines on the main copy share
+// one open ask, so a joined ask may carry another main-copy line; a 4K target
+// must always get a 4K ask and an HD target never one.
+func askFits(res *holyarrs.AskResult, m holyarrs.Match) bool {
+	a := res.Ask
+	if a.Kind != m.Kind {
+		return false
+	}
+	// A series asked by TVDB or IMDb only cannot be matched by TMDB id;
+	// HolyArrs resolved the id itself, so the kind check has to do.
+	if !m.Identifies(a) && m.TMDBID != "" {
+		return false
+	}
+	if a.FourK != (m.Quality == holyarrs.QualityFourK) {
+		return false
+	}
+	return a.Quality == m.Quality || res.Joined || res.Already
+}
 
-// CheckStatus probes each target's Seerr request id and maps the status back.
-// Queued and downloading targets also carry the download progress Seerr last
-// read from its Radarr/Sonarr queue. Targets whose connection is missing, or
-// whose probe errors, are skipped so one unreachable connection does not blank
-// the whole response.
+// approve approves a waiting ask: Silo already approved the request. It
+// returns the ask as it now stands and a note when approval did not happen.
+// Only asks seen waiting are approved: HolyArrs' approve route also
+// re-approves turned-down asks, which would overrule a refusal.
+func approve(ctx context.Context, client *holyarrs.Client, ask *holyarrs.Ask) (*holyarrs.Ask, string) {
+	actx, cancel := withBudget(ctx, maxWrite, 2.0/3)
+	res, err := client.ApproveAsk(actx, ask.ID)
+	cancel()
+	if err == nil && res.Ask.ID == ask.ID {
+		if n := strings.TrimSpace(res.Notice); n != "" {
+			return &res.Ask, "HolyArrs: " + n
+		}
+		return &res.Ask, ""
+	}
+	// Someone decided it first (409), or the answer was lost: read it again.
+	// HolyArrs keeps adding an approved title after the caller hangs up.
+	rctx, rcancel := withBudget(ctx, maxRead, 1)
+	fresh, gerr := client.GetAsk(rctx, ask.ID)
+	rcancel()
+	if gerr == nil && fresh.ID == ask.ID {
+		if fresh.State != holyarrs.StateAsked {
+			return fresh, ""
+		}
+		ask = fresh
+	}
+	why := "no usable answer"
+	if err != nil {
+		why = holyarrs.Describe(err)
+	}
+	return ask, "created in HolyArrs but not approved yet (" + why + "); approval is retried on the next status check"
+}
+
+// CheckStatus reads each target's ask and maps its state back. A waiting ask
+// is approved when the connection auto-approves, so an approval that failed
+// at Fulfill (HolyArrs says to approve again when its metadata server was
+// slow) heals without an admin. Targets whose connection is missing, or
+// whose read fails transiently, are left out so their last status stands.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
-	// Build one Seerr client per connection up front; the target loop reuses it.
-	byID := make(map[string]*httpclient.Client, len(req.GetConnections()))
+	type connState struct {
+		conn        Connection
+		client      *holyarrs.Client
+		unreachable bool
+		me          *bool // nil: not asked yet
+	}
+	conns := map[string]*connState{}
 	for _, c := range req.GetConnections() {
 		conn := connectionFromRouter(c)
-		byID[conn.ID] = httpclient.New(conn.BaseURL, conn.APIKey, nil)
+		if checkBaseURL(conn.BaseURL) != nil {
+			continue
+		}
+		conns[conn.ID] = &connState{conn: conn, client: holyarrs.New(conn.BaseURL, conn.APIKey)}
+	}
+	// authenticated tells a 404 for a deleted ask from one for a wrong
+	// key or URL: only an authenticated account's 404 means it is gone.
+	authenticated := func(cs *connState) bool {
+		if cs.me == nil {
+			mctx, cancel := withBudget(ctx, maxRead, 0.5)
+			_, err := cs.client.GetMe(mctx)
+			cancel()
+			ok := err == nil
+			cs.me = &ok
+		}
+		return *cs.me
 	}
 
+	type pending struct {
+		cs   *connState
+		ask  *holyarrs.Ask
+		slot int
+	}
 	var statuses []*pluginv1.TargetStatus
-	for _, tref := range req.GetTargets() {
-		client, ok := byID[tref.GetConnectionId()]
-		if !ok {
+	var waiting []pending
+	for _, ref := range req.GetTargets() {
+		cs, ok := conns[ref.GetConnectionId()]
+		if !ok || cs.unreachable {
 			continue
 		}
-		id, err := strconv.Atoi(tref.GetExternalId())
+		id, err := strconv.ParseInt(ref.GetExternalId(), 10, 64)
 		if err != nil || id <= 0 {
+			continue // no ask tracks it; Silo's presence check completes it
+		}
+		rctx, cancel := withBudget(ctx, maxRead, 0.5)
+		ask, err := cs.client.GetAsk(rctx, id)
+		cancel()
+		if err != nil {
+			code := holyarrs.StatusCode(err)
+			switch {
+			case code == http.StatusNotFound && authenticated(cs):
+				statuses = append(statuses, &pluginv1.TargetStatus{
+					Quality: ref.GetQuality(), ConnectionId: ref.GetConnectionId(),
+					Status: holyarrs.SiloFailed, ExternalStatus: "deleted",
+					Message: "the request no longer exists in HolyArrs",
+				})
+			case code == 0:
+				// Unreachable: skip this connection's other targets too.
+				cs.unreachable = true
+			}
 			continue
 		}
-		mr, err := seerr.GetRequest(ctx, client, id)
-		if err != nil {
-			var se *httpclient.StatusError
-			if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
-				// Deleted in Seerr: 404s forever. Map to a terminal failed
-				// status so the target stops sticking queued.
-				statuses = append(statuses, &pluginv1.TargetStatus{
-					Quality:      tref.GetQuality(),
-					ConnectionId: tref.GetConnectionId(),
-					Status:       "failed",
-					Message:      "request no longer present in Seerr",
-				})
-			}
-			continue // transient errors: skip, retry next cycle
+		if ask.ID != id {
+			continue
 		}
-		status := seerr.MapStatus(mr.Status, mr.MediaStatus())
-		st := &pluginv1.TargetStatus{
-			Quality:        tref.GetQuality(),
-			ConnectionId:   tref.GetConnectionId(),
-			Status:         status,
-			ExternalStatus: itoa(mr.MediaStatus()),
+		statuses = append(statuses, statusOf(ref, ask, nil))
+		if ask.State == holyarrs.StateAsked && cs.conn.AutoApprove {
+			waiting = append(waiting, pending{cs, ask, len(statuses) - 1})
 		}
-		if status == "queued" || status == "downloading" {
-			st.Progress = downloadProgress(seerr.EvaluateProgress(mr.Downloads()))
+	}
+	// Approvals go last and only while time is left, so a slow HolyArrs
+	// never costs the statuses already read.
+	for _, p := range waiting {
+		if budget(ctx, time.Hour, 1) < 15*time.Second {
+			break
 		}
-		statuses = append(statuses, st)
+		ask, note := approve(ctx, p.cs.client, p.ask)
+		ref := &pluginv1.TargetRef{Quality: statuses[p.slot].GetQuality(), ConnectionId: statuses[p.slot].GetConnectionId()}
+		var notes []string
+		if note != "" {
+			notes = append(notes, note)
+		}
+		statuses[p.slot] = statusOf(ref, ask, notes)
 	}
 	return &pluginv1.CheckStatusResponse{Statuses: statuses}, nil
 }
 
-// downloadProgress converts the aggregate to the wire message. Nil stays nil,
-// which tells the host nothing is in flight.
-func downloadProgress(p *seerr.Progress) *pluginv1.DownloadProgress {
-	if p == nil {
+func statusOf(ref *pluginv1.TargetRef, ask *holyarrs.Ask, notes []string) *pluginv1.TargetStatus {
+	mapped := holyarrs.MapStatus(ask)
+	return &pluginv1.TargetStatus{
+		Quality:        ref.GetQuality(),
+		ConnectionId:   ref.GetConnectionId(),
+		Status:         mapped.Status,
+		ExternalStatus: mapped.External,
+		Message:        joinMessages(append(notes, mapped.Message)...),
+		Wording:        wording(mapped),
+	}
+}
+
+// wording converts a mapped status's wording. Silo accepts wording only on
+// queued and downloading targets.
+func wording(m holyarrs.Mapped) *pluginv1.RequestStatusWording {
+	if m.Wording == nil || (m.Status != holyarrs.SiloQueued && m.Status != holyarrs.SiloDownloading) {
 		return nil
 	}
-	out := &pluginv1.DownloadProgress{
-		Phase:      p.Phase,
-		BytesTotal: p.BytesTotal,
-		BytesLeft:  p.BytesLeft,
-		Downloads:  int32(p.Downloads),
-	}
-	if p.EstimatedCompletion != nil {
-		out.EstimatedCompletion = timestamppb.New(*p.EstimatedCompletion)
-	}
-	return out
+	return &pluginv1.RequestStatusWording{Label: m.Wording.Label, Detail: m.Wording.Detail}
 }
 
-// TestConnection verifies the base URL + API key by calling /auth/me, then
-// checks any configured Radarr/Sonarr servers against Seerr's. Never returns a
-// gRPC error; failure is Ok:false + message.
+// TestConnection checks the base URL and API key against /auth/me, the
+// account's permissions for what the connection is set to do, and the
+// configured quality lines against those the account may ask for. It never
+// submits a request and never returns a gRPC error.
 func (s *Server) TestConnection(ctx context.Context, req *pluginv1.TestConnectionRequest) (*pluginv1.TestConnectionResponse, error) {
 	conn := connectionFromRouter(req.GetConnection())
-	client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
-	if err := seerr.Me(ctx, client); err != nil {
-		return &pluginv1.TestConnectionResponse{Ok: false, Message: err.Error()}, nil
+	failed := func(msg string) (*pluginv1.TestConnectionResponse, error) {
+		return &pluginv1.TestConnectionResponse{Ok: false, Message: msg}, nil
 	}
-	fieldErrs, unreachable := configuredServerErrors(ctx, newServerLister(client), conn, true)
-	if msgs := sortedMessages(fieldErrs); len(msgs) > 0 {
-		return &pluginv1.TestConnectionResponse{Ok: false, Message: strings.Join(msgs, "; ")}, nil
+	if err := checkBaseURL(conn.BaseURL); err != nil {
+		return failed(err.Error())
 	}
-	if len(unreachable) > 0 {
-		return &pluginv1.TestConnectionResponse{Ok: false, Message: "connected, but could not list Seerr's servers to check " + strings.Join(unreachable, ", ")}, nil
+	if errs := conn.FieldErrors(); len(errs) > 0 {
+		return failed(joinFieldErrors(errs))
 	}
-	return &pluginv1.TestConnectionResponse{Ok: true, Message: "connection successful"}, nil
+	client := holyarrs.New(conn.BaseURL, conn.APIKey)
+	me, err := client.GetMe(ctx)
+	if err != nil {
+		return failed(holyarrs.Describe(err))
+	}
+	if msg := permissionProblems(me, conn); msg != "" {
+		return failed(msg)
+	}
+	limit, err := client.GetLimit(ctx)
+	if err != nil {
+		return failed("connected, but could not read the account's request qualities: " + holyarrs.Describe(err))
+	}
+	if errs := qualityErrors(limit, conn); len(errs) > 0 {
+		return failed(joinFieldErrors(errs))
+	}
+	return &pluginv1.TestConnectionResponse{Ok: true, Message: fmt.Sprintf("connected to HolyArrs as %q", me.Name)}, nil
 }
 
-// ListConfigOptions fills the Radarr/Sonarr server selects from Seerr's own
-// server lists. A Seerr that cannot be reached gets no options, and the form
-// falls back to each field's static "Seerr default" option.
+// permissionProblems says what the account lacks for the connection's
+// settings, or what it holds that would overrule them; "" when it fits.
+func permissionProblems(me *holyarrs.Me, conn Connection) string {
+	var missing []string
+	if !me.Has(holyarrs.PermAsk) {
+		missing = append(missing, holyarrs.PermAsk)
+	}
+	if conn.AutoApprove && !me.Has(holyarrs.PermApprove) {
+		missing = append(missing, holyarrs.PermApprove)
+	}
+	if conn.Supports4K && !me.Has(holyarrs.PermAskFourK) {
+		missing = append(missing, holyarrs.PermAskFourK)
+	}
+	if len(missing) > 0 {
+		return fmt.Sprintf("the HolyArrs account %q lacks the %s permission(s) this connection needs", me.Name, strings.Join(missing, ", "))
+	}
+	// With auto-approve off, HolyArrs admins decide. An account that
+	// auto-approves its own asks would approve them anyway. The owner's
+	// auto-approval depends on a setting this key may not read, so the
+	// check covers other accounts only.
+	if !conn.AutoApprove && me.Role != "owner" && me.Has(holyarrs.PermAutoApprove) {
+		return fmt.Sprintf("auto_approve is off, but the HolyArrs account %q has the auto_approve permission, so HolyArrs would approve its requests anyway; remove that permission or turn auto_approve on", me.Name)
+	}
+	return ""
+}
+
+// ListConfigOptions fills the quality selects from the lines the account may
+// ask for. An unreachable HolyArrs gets no options, and the form falls back
+// to each field's static options.
 func (s *Server) ListConfigOptions(ctx context.Context, req *pluginv1.ListConfigOptionsRequest) (*pluginv1.ListConfigOptionsResponse, error) {
 	conn := connectionFromRouter(req.GetConnection())
-	if strings.TrimSpace(conn.BaseURL) == "" {
+	if checkBaseURL(conn.BaseURL) != nil || strings.TrimSpace(conn.APIKey) == "" {
 		return &pluginv1.ListConfigOptionsResponse{}, nil
 	}
-	client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
-	ctx, cancel := serverLookupContext(ctx)
+	ctx, cancel := lookupContext(ctx)
 	defer cancel()
-	return &pluginv1.ListConfigOptionsResponse{OptionsByField: serverOptions(ctx, newServerLister(client))}, nil
+	limit, err := holyarrs.New(conn.BaseURL, conn.APIKey).GetLimit(ctx)
+	if err != nil {
+		return &pluginv1.ListConfigOptionsResponse{}, nil
+	}
+	return &pluginv1.ListConfigOptionsResponse{OptionsByField: qualityOptions(limit)}, nil
 }
 
-// Validate checks the server selects at save time: a value must be a server
-// id, and when Seerr can be reached it must name a server of the field's kind
-// and tier. An unreachable Seerr does not block the save; Fulfill and
+// Validate checks the config at save time: field types and quality ids
+// always; the base URL's form; and, when HolyArrs answers, the lines against
+// the account's. An unreachable HolyArrs does not block saving; Fulfill and
 // TestConnection check again.
 func (s *Server) Validate(ctx context.Context, req *pluginv1.ValidateRequest) (*pluginv1.ValidateResponse, error) {
-	ctx, cancel := serverLookupContext(ctx)
-	defer cancel()
 	conn := connectionFromRouter(req.GetConnection())
-	checkSeerr := strings.TrimSpace(conn.BaseURL) != ""
-	var lister *serverLister
-	if checkSeerr {
-		lister = newServerLister(httpclient.New(conn.BaseURL, conn.APIKey, nil))
+	out := &pluginv1.ValidateResponse{FieldErrors: conn.FieldErrors()}
+	baseOK := true
+	if strings.TrimSpace(conn.BaseURL) != "" {
+		if err := checkBaseURL(conn.BaseURL); err != nil {
+			out.FormError = err.Error()
+			baseOK = false
+		}
 	}
-	fieldErrs, _ := configuredServerErrors(ctx, lister, conn, checkSeerr)
-	if len(fieldErrs) == 0 {
-		return &pluginv1.ValidateResponse{}, nil
+	if baseOK && conn.BaseURL != "" && strings.TrimSpace(conn.APIKey) != "" {
+		lctx, cancel := lookupContext(ctx)
+		limit, err := holyarrs.New(conn.BaseURL, conn.APIKey).GetLimit(lctx)
+		cancel()
+		if err == nil {
+			for k, v := range qualityErrors(limit, conn) {
+				if _, ok := out.FieldErrors[k]; !ok {
+					out.FieldErrors[k] = v
+				}
+			}
+		}
 	}
-	return &pluginv1.ValidateResponse{FieldErrors: fieldErrs}, nil
+	if len(out.FieldErrors) == 0 {
+		out.FieldErrors = nil
+	}
+	return out, nil
 }
 
-// sortedMessages returns the messages of fieldErrs in server-field order.
-func sortedMessages(fieldErrs map[string]string) []string {
+// joinFieldErrors joins field errors in a stable order.
+func joinFieldErrors(errs map[string]string) string {
+	keys := make([]string, 0, len(errs))
+	for k := range errs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	msgs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		msgs = append(msgs, errs[k])
+	}
+	return strings.Join(msgs, "; ")
+}
+
+// joinMessages joins the non-empty messages.
+func joinMessages(msgs ...string) string {
 	var out []string
-	for _, f := range serverFields {
-		if m, ok := fieldErrs[f.Key]; ok {
+	for _, m := range msgs {
+		if m = strings.TrimSpace(m); m != "" {
 			out = append(out, m)
 		}
 	}
-	return out
+	return strings.Join(out, "; ")
 }

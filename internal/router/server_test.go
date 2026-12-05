@@ -1,850 +1,651 @@
 package router
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"sync"
+	"strings"
 	"testing"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"google.golang.org/protobuf/encoding/prototext"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
+	"github.com/grtn91/silo-plugins-requests-holyarrs/internal/holyarrs"
 )
 
-// seerrStub records POST bodies and serves canned create responses.
-type seerrStub struct {
-	mu     sync.Mutex
-	bodies []map[string]any
-}
-
-func (s *seerrStub) handler(t *testing.T) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/request" && r.Method == http.MethodPost {
-			var b map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&b)
-			s.mu.Lock()
-			s.bodies = append(s.bodies, b)
-			n := len(s.bodies)
-			s.mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
-			// distinct ids so we can tell HD/4K targets apart
-			_, _ = w.Write([]byte(`{"id":` + itoa(100+n) + `,"status":2,"media":{"status":2}}`))
-			return
-		}
-		http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, http.StatusNotFound)
-	})
-}
-
-func conn(t *testing.T, id, baseURL string, supports4k bool) *pluginv1.RouterConnection {
-	cfg, err := structpb.NewStruct(map[string]any{"supports_4k": supports4k})
+func fulfill(t *testing.T, d *pluginv1.RequestDescriptor, qs []*pluginv1.RequestedQuality, conns ...*pluginv1.RouterConnection) *pluginv1.FulfillResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	resp, err := New().Fulfill(ctx, &pluginv1.FulfillRequest{Request: d, Qualities: qs, Connections: conns})
 	if err != nil {
-		t.Fatalf("structpb: %v", err)
+		t.Fatalf("Fulfill returned a gRPC error: %v", err)
 	}
-	return &pluginv1.RouterConnection{Id: id, BaseUrl: baseURL, ApiKey: "k", Config: cfg}
+	return resp
 }
 
-func TestFulfillHDOnly(t *testing.T) {
-	stub := &seerrStub{}
-	srv := httptest.NewServer(stub.handler(t))
-	defer srv.Close()
-
-	resp, err := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	if err != nil {
-		t.Fatalf("Fulfill: %v", err)
-	}
+func one(t *testing.T, resp *pluginv1.FulfillResponse) *pluginv1.FulfillmentTarget {
+	t.Helper()
 	if len(resp.GetTargets()) != 1 {
-		t.Fatalf("want 1 target, got %d msg=%q", len(resp.GetTargets()), resp.GetMessage())
+		t.Fatalf("want 1 target, got %d (message %q)", len(resp.GetTargets()), resp.GetMessage())
 	}
-	tgt := resp.GetTargets()[0]
-	if tgt.GetStatus() != "queued" || tgt.GetQuality() != "1080p" || tgt.GetExternalId() != "101" {
-		t.Fatalf("bad target: %+v", tgt)
+	return resp.GetTargets()[0]
+}
+
+func TestFulfillMovieHDApprovesThePendingAsk(t *testing.T) {
+	f := newFake(t)
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalId != "101" || tg.Quality != "1080p" || tg.ConnectionId != "c1" || tg.ExternalStatus != "approved/searching" {
+		t.Fatalf("target = %+v", tg)
 	}
-	if stub.bodies[0]["is4k"] != false || stub.bodies[0]["mediaType"] != "movie" || stub.bodies[0]["mediaId"] != float64(42) {
-		t.Fatalf("bad body: %+v", stub.bodies[0])
+	if tg.Wording.GetLabel() != "Searching" {
+		t.Fatalf("wording = %+v", tg.Wording)
 	}
-	if _, ok := stub.bodies[0]["seasons"]; ok {
-		t.Fatalf("movie body must not carry seasons: %+v", stub.bodies[0])
+	if f.creates[0] != (holyarrs.AskBody{ID: "tmdb:693134", Kind: "movie", Quality: "standard", Follow: false}) {
+		t.Fatalf("create body = %+v", f.creates[0])
+	}
+	if _, approves, _ := f.counts(); approves != 1 {
+		t.Fatalf("approves = %d, want 1", approves)
 	}
 }
 
-func TestFulfillHDPlus4KWhenSupported(t *testing.T) {
-	stub := &seerrStub{}
-	srv := httptest.NewServer(stub.handler(t))
-	defer srv.Close()
-
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tmdb": "9"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}, {Id: "2160p", Is4K: true}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-	})
-	if len(resp.GetTargets()) != 2 {
-		t.Fatalf("want 2 targets, got %d", len(resp.GetTargets()))
+func TestFulfillAutoApprovedAskIsNotApprovedAgain(t *testing.T) {
+	f := newFake(t)
+	f.setPerms("ask", "approve", "auto_approve")
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalStatus != "approved/searching" {
+		t.Fatalf("target = %+v", tg)
 	}
-	if stub.bodies[0]["is4k"] != false || stub.bodies[1]["is4k"] != true {
-		t.Fatalf("is4k mapping wrong: %+v %+v", stub.bodies[0], stub.bodies[1])
-	}
-	if stub.bodies[0]["mediaType"] != "tv" || stub.bodies[0]["seasons"] != "all" {
-		t.Fatalf("series should map to tv + seasons all: %+v", stub.bodies[0])
+	if _, approves, _ := f.counts(); approves != 0 {
+		t.Fatalf("approves = %d, want 0", approves)
 	}
 }
 
-func TestFulfill4KSkippedWhenUnsupported(t *testing.T) {
-	stub := &seerrStub{}
-	srv := httptest.NewServer(stub.handler(t))
-	defer srv.Close()
-
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "9"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}, {Id: "2160p", Is4K: true}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	if len(resp.GetTargets()) != 1 || resp.GetTargets()[0].GetQuality() != "1080p" {
-		t.Fatalf("4k should be skipped, got %d targets", len(resp.GetTargets()))
+func TestFulfillApprovalDisabledLeavesTheAskWaiting(t *testing.T) {
+	f := newFake(t)
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", map[string]any{"auto_approve": false})))
+	if tg.Status != "queued" || tg.ExternalStatus != "asked" || tg.ExternalId != "101" || tg.Wording.GetLabel() != "Awaiting approval" {
+		t.Fatalf("target = %+v", tg)
 	}
-	if len(stub.bodies) != 1 {
-		t.Fatalf("only the HD request should be sent, got %d", len(stub.bodies))
+	if _, approves, _ := f.counts(); approves != 0 {
+		t.Fatalf("approves = %d, want 0", approves)
 	}
 }
 
-func TestFulfillMissingTMDBReturnsMessage(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "should not be called", http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	if len(resp.GetTargets()) != 0 || resp.GetMessage() == "" {
-		t.Fatalf("missing tmdb should yield zero targets + a request-level message, got %d targets msg=%q", len(resp.GetTargets()), resp.GetMessage())
+func TestFulfillApprovalWithoutPermissionKeepsTheID(t *testing.T) {
+	f := newFake(t)
+	f.setPerms("ask")
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalId != "101" || tg.ExternalStatus != "asked" {
+		t.Fatalf("target = %+v", tg)
+	}
+	if !strings.Contains(tg.Message, "not approved yet") || !strings.Contains(tg.Message, "403") {
+		t.Fatalf("message = %q", tg.Message)
 	}
 }
 
-func TestFulfillDuplicateRecoversID(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/request" && r.Method == http.MethodPost:
-			w.WriteHeader(http.StatusConflict)
-			w.Write([]byte(`{"message":"already requested"}`))
-		case r.URL.Path == "/api/v1/request" && r.Method == http.MethodGet:
-			w.Write([]byte(`{"results":[{"id":314,"is4k":false,"media":{"mediaType":"movie","tmdbId":42}}]}`))
-		default:
-			http.Error(w, "unexpected", http.StatusNotFound)
+func TestFulfillApprovalFailureAfterCreatePreservesTheID(t *testing.T) {
+	f := newFake(t)
+	f.onApprove = func(w http.ResponseWriter, id int64) bool {
+		reply(w, 503, map[string]string{"error": "The metadata server did not answer in time. It is back in Waiting; approve it again."})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalId != "101" || !strings.Contains(tg.Message, "retried") {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillConcurrentApprovalReadsTheDecision(t *testing.T) {
+	f := newFake(t)
+	f.onApprove = func(w http.ResponseWriter, id int64) bool {
+		// Another approver won the race.
+		approveInPlace(f.find(id))
+		reply(w, 409, map[string]string{"error": "this ask was already decided"})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalStatus != "approved/searching" || tg.Message != "" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillMovie4KAndDualQuality(t *testing.T) {
+	f := newFake(t)
+	resp := fulfill(t, movie, []*pluginv1.RequestedQuality{hd, uhd}, f.conn("c1", map[string]any{"supports_4k": true}))
+	if len(resp.Targets) != 2 {
+		t.Fatalf("targets = %+v", resp.Targets)
+	}
+	byQ := map[string]*pluginv1.FulfillmentTarget{}
+	for _, tg := range resp.Targets {
+		byQ[tg.Quality] = tg
+	}
+	if byQ["1080p"].ExternalId == byQ["2160p"].ExternalId || byQ["1080p"].ExternalId == "" || byQ["2160p"].ExternalId == "" {
+		t.Fatalf("HD and 4K must be separate asks: %+v", resp.Targets)
+	}
+	qualities := map[string]bool{}
+	for _, c := range f.creates {
+		qualities[c.Quality] = true
+	}
+	if !qualities["standard"] || !qualities["4k"] {
+		t.Fatalf("creates = %+v", f.creates)
+	}
+}
+
+func TestFulfill4KSkipsAConnectionWithout4K(t *testing.T) {
+	f := newFake(t)
+	resp := fulfill(t, movie, []*pluginv1.RequestedQuality{uhd}, f.conn("c1", nil))
+	if len(resp.Targets) != 0 || resp.Message == "" {
+		t.Fatalf("resp = %+v", resp)
+	}
+	if creates, _, _ := f.counts(); creates != 0 {
+		t.Fatal("a 4K request must never be sent as HD")
+	}
+}
+
+func TestFulfillSeriesHDAnd4K(t *testing.T) {
+	f := newFake(t)
+	resp := fulfill(t, show, []*pluginv1.RequestedQuality{hd, uhd}, f.conn("c1", map[string]any{"supports_4k": true}))
+	if len(resp.Targets) != 2 {
+		t.Fatalf("targets = %+v", resp.Targets)
+	}
+	for _, c := range f.creates {
+		if c.Kind != "show" || c.ID != "tmdb:1399" {
+			t.Fatalf("create = %+v", c)
 		}
-	}))
-	defer srv.Close()
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	tgt := resp.GetTargets()[0]
-	if tgt.GetStatus() != "queued" || tgt.GetExternalId() != "314" {
-		t.Fatalf("409 should recover the existing id as queued: %+v", tgt)
 	}
-}
-
-func TestFulfillEmptyBodyRecoversID(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/request" && r.Method == http.MethodPost:
-			w.WriteHeader(http.StatusCreated) // 201 with an empty body: no usable id
-		case r.URL.Path == "/api/v1/request" && r.Method == http.MethodGet:
-			w.Write([]byte(`{"results":[{"id":271,"is4k":false,"media":{"mediaType":"movie","tmdbId":42,"status":3}}]}`))
-		default:
-			http.Error(w, "unexpected", http.StatusNotFound)
+	for _, tg := range resp.Targets {
+		if tg.Status != "queued" || tg.ExternalId == "" {
+			t.Fatalf("target = %+v", tg)
 		}
-	}))
-	defer srv.Close()
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	if len(resp.GetTargets()) != 1 {
-		t.Fatalf("want 1 target, got %d", len(resp.GetTargets()))
-	}
-	tgt := resp.GetTargets()[0]
-	if tgt.GetStatus() != "queued" || tgt.GetExternalId() != "271" {
-		t.Fatalf("empty-body create should recover the existing id as queued: %+v", tgt)
 	}
 }
 
-func TestFulfillRecoversRequestOutsideRecentPage(t *testing.T) {
-	for _, mediaType := range []string{"movie", "series"} {
-		for _, is4k := range []bool{false, true} {
-			for _, createStatus := range []int{http.StatusConflict, http.StatusCreated, http.StatusAccepted} {
-				t.Run(fmt.Sprintf("%s/4k=%t/status=%d", mediaType, is4k, createStatus), func(t *testing.T) {
-					apiType := mediaType
-					if mediaType == "series" {
-						apiType = "tv"
-					}
-					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						switch {
-						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/request":
-							w.WriteHeader(createStatus)
-							if createStatus == http.StatusAccepted {
-								fmt.Fprint(w, `{"message":"No seasons available to request"}`)
-							}
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/"+apiType+"/42":
-							// Detail responses contain every request for the title. The
-							// request entries can omit the enclosing media and be unordered.
-							fmt.Fprintf(w, `{"mediaInfo":{"tmdbId":42,"mediaType":%q,"status":5,"status4k":3,"requests":[
-								{"id":900,"status":3,"is4k":%t},
-								{"id":901,"status":4,"is4k":%t},
-								{"id":902,"status":5,"is4k":%t},
-								{"id":0,"status":2,"is4k":%t},
-								{"id":17,"status":2,"is4k":%t},
-								{"id":18,"status":2,"is4k":%t},
-								{"id":1000,"status":2,"is4k":%t}
-							]}}`, apiType, is4k, is4k, is4k, is4k, is4k, is4k, !is4k)
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/request":
-							// The latest 100 requests have no match for this older title.
-							results := make([]seerr.MediaRequest, 100)
-							for i := range results {
-								results[i] = seerr.MediaRequest{ID: 2000 + i, Is4K: is4k, Media: seerr.MediaInfo{TMDBID: 2000 + i}}
-							}
-							_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-						default:
-							http.NotFound(w, r)
-						}
-					}))
-					t.Cleanup(srv.Close)
+func TestFulfillSeriesFallsBackToTVDB(t *testing.T) {
+	f := newFake(t)
+	d := &pluginv1.RequestDescriptor{MediaType: "series", ExternalIds: map[string]string{"tvdb": "121361"}}
+	tg := one(t, fulfill(t, d, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || f.creates[0].ID != "tvdb:121361" {
+		t.Fatalf("target=%+v creates=%+v", tg, f.creates)
+	}
+}
 
-					resp, err := New().Fulfill(t.Context(), &pluginv1.FulfillRequest{
-						Request:     &pluginv1.RequestDescriptor{MediaType: mediaType, ExternalIds: map[string]string{"tmdb": "42"}},
-						Qualities:   []*pluginv1.RequestedQuality{{Id: "test-tier", Is4K: is4k}},
-						Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-					})
-					if err != nil || len(resp.GetTargets()) != 1 {
-						t.Fatalf("Fulfill: response=%v err=%v", resp, err)
-					}
-					target := resp.GetTargets()[0]
-					wantStatus := "5"
-					if is4k {
-						wantStatus = "3"
-					}
-					if target.GetStatus() != "queued" || target.GetExternalId() != "18" || target.GetExternalStatus() != wantStatus {
-						t.Fatalf("want queued request 18 with tier status %s, got %v", wantStatus, target)
-					}
-				})
+func TestFulfillCustomQualityMapping(t *testing.T) {
+	f := newFake(t)
+	f.limit = map[string]any{"qualities": map[string]any{
+		"movie": []map[string]any{{"id": "standard"}, {"id": "own-remux", "name": "Remux", "extra": true}},
+		"show":  []map[string]any{{"id": "standard"}},
+	}}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", map[string]any{"hd_quality": "own-remux"})))
+	if tg.Status != "queued" || f.creates[0].Quality != "own-remux" {
+		t.Fatalf("target=%+v creates=%+v", tg, f.creates)
+	}
+}
+
+func TestFulfillUnsupportedQualityFailsWithoutDowngrade(t *testing.T) {
+	f := newFake(t)
+	f.setPerms("ask", "approve") // no ask_four_k
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{uhd}, f.conn("c1", map[string]any{"supports_4k": true})))
+	if tg.Status != "failed" || !strings.Contains(tg.Message, "cannot be asked for") {
+		t.Fatalf("target = %+v", tg)
+	}
+	if len(f.creates) != 1 || f.creates[0].Quality != "4k" {
+		t.Fatalf("creates = %+v", f.creates)
+	}
+}
+
+func TestFulfillRequestLevelFailures(t *testing.T) {
+	f := newFake(t)
+	for name, d := range map[string]*pluginv1.RequestDescriptor{
+		"unsupported media type": {MediaType: "music", ExternalIds: map[string]string{"tmdb": "1"}},
+		"movie without tmdb":     {MediaType: "movie", ExternalIds: map[string]string{"imdb": "tt1"}},
+		"bad tmdb":               {MediaType: "movie", ExternalIds: map[string]string{"tmdb": "12a"}},
+		"series without ids":     {MediaType: "series", ExternalIds: map[string]string{"imdb": "nm123"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := fulfill(t, d, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil))
+			if len(resp.Targets) != 0 || resp.Message == "" {
+				t.Fatalf("resp = %+v", resp)
 			}
-		}
-	}
-}
-
-// A 4K target's external status is the media's status4k, on both the create
-// and the duplicate-recovery paths; the HD tier's status is available here.
-func TestFulfill4KExternalStatusReadsStatus4K(t *testing.T) {
-	for _, dup := range []bool{false, true} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.URL.Path == "/api/v1/request" && r.Method == http.MethodPost && dup:
-				w.WriteHeader(http.StatusConflict)
-			case r.URL.Path == "/api/v1/request" && r.Method == http.MethodPost:
-				w.WriteHeader(http.StatusCreated)
-				w.Write([]byte(`{"id":61,"status":2,"is4k":true,"media":{"mediaType":"movie","tmdbId":42,"status":5,"status4k":2}}`))
-			case r.URL.Path == "/api/v1/request" && r.Method == http.MethodGet:
-				w.Write([]byte(`{"results":[{"id":62,"is4k":true,"media":{"mediaType":"movie","tmdbId":42,"status":5,"status4k":3}}]}`))
-			default:
-				http.Error(w, "unexpected", http.StatusNotFound)
-			}
-		}))
-		resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-			Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
-			Qualities:   []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}},
-			Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
 		})
-		srv.Close()
-		want := "2"
-		if dup {
-			want = "3"
-		}
-		if len(resp.GetTargets()) != 1 {
-			t.Fatalf("dup=%t: want 1 target, got %d", dup, len(resp.GetTargets()))
-		}
-		if tgt := resp.GetTargets()[0]; tgt.GetStatus() != "queued" || tgt.GetExternalStatus() != want {
-			t.Fatalf("dup=%t: want queued with external status %s, got %+v", dup, want, tgt)
-		}
+	}
+	if creates, _, _ := f.counts(); creates != 0 {
+		t.Fatal("nothing may be sent for an invalid request")
 	}
 }
 
-func TestFulfillZeroTargetsReturnsMessage(t *testing.T) {
-	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", "http://unused", false)},
-	})
-	if len(resp.GetTargets()) != 0 || resp.GetMessage() == "" {
-		t.Fatalf("want zero targets + a message, got %d targets msg=%q", len(resp.GetTargets()), resp.GetMessage())
+func TestFulfillMultipleConnectionsAndPartialFailure(t *testing.T) {
+	good := newFake(t)
+	bad := newFake(t)
+	bad.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 400, map[string]string{"error": "the movies part is off"})
+		return true
+	}
+	down := &pluginv1.RouterConnection{Id: "down", BaseUrl: deadURL(t), ApiKey: testKey}
+	resp := fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, good.conn("good", nil), bad.conn("bad", nil), down)
+	got := map[string]*pluginv1.FulfillmentTarget{}
+	for _, tg := range resp.Targets {
+		got[tg.ConnectionId] = tg
+	}
+	if got["good"].GetStatus() != "queued" || got["bad"].GetStatus() != "failed" || got["down"].GetStatus() != "failed" {
+		t.Fatalf("targets = %+v", resp.Targets)
+	}
+	if !strings.Contains(got["bad"].Message, "the movies part is off") {
+		t.Fatalf("bad message = %q", got["bad"].Message)
+	}
+	if strings.Contains(got["down"].Message, testKey) {
+		t.Fatal("API key leaked into a message")
 	}
 }
 
-func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// request 5 -> processing (downloading); request 6 -> available (completed)
-		switch r.URL.Path {
-		case "/api/v1/request/5":
-			w.Write([]byte(`{"id":5,"status":2,"media":{"status":3}}`))
-		case "/api/v1/request/6":
-			w.Write([]byte(`{"id":6,"status":2,"media":{"status":5}}`))
-		default:
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+func TestFulfillInvalidConfigFailsTheTarget(t *testing.T) {
+	f := newFake(t)
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", map[string]any{"hd_quality": "Ultra HD!"})))
+	if tg.Status != "failed" || !strings.Contains(tg.Message, "hd_quality") {
+		t.Fatalf("target = %+v", tg)
+	}
+	if creates, _, _ := f.counts(); creates != 0 {
+		t.Fatal("must not send with a broken config")
+	}
+}
 
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request: &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets: []*pluginv1.TargetRef{
-			{Quality: "1080p", ConnectionId: "c1", ExternalId: "5"},
-			{Quality: "2160p", ConnectionId: "c1", ExternalId: "6"},
-			{Quality: "1080p", ConnectionId: "missing", ExternalId: "9"}, // connection not provided -> skipped
-		},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-	})
+func TestFulfillJoinedAndAlreadyAsks(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 7, Kind: "movie", TMDBID: "693134", Ref: "tmdb:693134", Quality: "standard", State: holyarrs.StateAsked})
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "7" || tg.Status != "queued" || !strings.Contains(tg.Message, "joined") {
+		t.Fatalf("joined target = %+v", tg)
+	}
+	// A retry is "already": same ask, no new one, no second approval.
+	tg = one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "7" {
+		t.Fatalf("retry target = %+v", tg)
+	}
+	if len(f.asks) != 1 {
+		t.Fatalf("retry created a duplicate: %d asks", len(f.asks))
+	}
+	if _, approves, _ := f.counts(); approves != 1 {
+		t.Fatalf("approves = %d, want 1", approves)
+	}
+}
+
+func TestFulfillRejectsAnAskForAnotherTitle(t *testing.T) {
+	f := newFake(t)
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 201, map[string]any{"ask": holyarrs.Ask{ID: 5, Kind: "movie", TMDBID: "1", Ref: "tmdb:1", Quality: "standard", State: "approved"}})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "failed" || tg.ExternalId != "" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillRejectsAnHDAskFor4K(t *testing.T) {
+	f := newFake(t)
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 201, map[string]any{"ask": holyarrs.Ask{ID: 5, Kind: "movie", TMDBID: "693134", Quality: "standard", State: "approved"}})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{uhd}, f.conn("c1", map[string]any{"supports_4k": true})))
+	if tg.Status != "failed" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillAlreadyAvailable(t *testing.T) {
+	f := newFake(t)
+	f.inLibrary["tmdb:693134"] = map[string]any{"error": "this movie is already in the Library, ready to watch", "title_id": 9, "ready": true}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "completed" || tg.ExternalId != "" || tg.ExternalStatus != "available" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillOwnedOnAMediaServer(t *testing.T) {
+	f := newFake(t)
+	f.inLibrary["tmdb:693134"] = map[string]any{"error": "this movie is already on Plex, ready to watch", "title_id": 0, "ready": true, "server": "Plex"}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "completed" || tg.ExternalId != "" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillAlreadyManagedWithoutAnAsk(t *testing.T) {
+	f := newFake(t)
+	f.inLibrary["tmdb:693134"] = map[string]any{"error": "this movie is already in the Library; HolyArrs is looking for it", "title_id": 9, "ready": false}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "queued" || tg.ExternalId != "" || tg.ExternalStatus != "in_library" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillAlreadyManagedWithAnAvailableAsk(t *testing.T) {
+	f := newFake(t)
+	f.inLibrary["tmdb:693134"] = map[string]any{"error": "…looking for it", "title_id": 9, "ready": false}
+	f.addAsk(holyarrs.Ask{ID: 3, Kind: "movie", TMDBID: "693134", Ref: "tmdb:693134", Quality: "standard", State: holyarrs.StateAvailable})
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "3" || tg.Status != "completed" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillQualityConflictReconciles(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 8, Kind: "movie", TMDBID: "693134", Ref: "tmdb:693134", Quality: "standard", State: holyarrs.StateApproved, TitleID: ptr(int64(1)), Step: &holyarrs.Step{Kind: "downloading"}})
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 409, map[string]string{"error": "someone already asked for this movie in that quality; decide their ask instead"})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "8" || tg.Status != "downloading" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillConflictWithoutAMatchFails(t *testing.T) {
+	f := newFake(t)
+	// A turned-down ask must not be reused, and a 409 is not a duplicate.
+	f.addAsk(holyarrs.Ask{ID: 8, Kind: "movie", TMDBID: "693134", Ref: "tmdb:693134", Quality: "standard", State: holyarrs.StateTurnedDown})
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 409, map[string]string{"error": "the movies part is switched off"})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "failed" || tg.ExternalId != "" || !strings.Contains(tg.Message, "switched off") {
+		t.Fatalf("target = %+v", tg)
+	}
+	if _, approves, _ := f.counts(); approves != 0 {
+		t.Fatal("a turned-down ask must never be approved")
+	}
+}
+
+func TestFulfillAmbiguousTimeoutReconciles(t *testing.T) {
+	f := newFake(t)
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		// HolyArrs made the ask but the answer is lost.
+		f.nextID++
+		f.asks = append(f.asks, &holyarrs.Ask{ID: f.nextID, Kind: body.Kind, TMDBID: "693134", Ref: body.ID, Quality: body.Quality, State: holyarrs.StateAsked})
+		reply(w, 502, nil)
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "101" || tg.Status != "queued" || !strings.Contains(tg.Message, "unclear") {
+		t.Fatalf("target = %+v", tg)
+	}
+	if _, _, lists := f.counts(); lists != 1 {
+		t.Fatalf("lists = %d", lists)
+	}
+}
+
+func TestFulfillAmbiguousWithoutAnAskFails(t *testing.T) {
+	f := newFake(t)
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		reply(w, 500, map[string]string{"error": "something went wrong; see the log"})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "failed" || tg.ExternalId != "" || !strings.Contains(tg.Message, "retrying is safe") {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillEmpty2xxRecoversTheID(t *testing.T) {
+	f := newFake(t)
+	f.onCreate = func(w http.ResponseWriter, body holyarrs.AskBody) bool {
+		f.asks = append(f.asks, &holyarrs.Ask{ID: 55, Kind: body.Kind, TMDBID: "693134", Ref: body.ID, Quality: body.Quality, State: holyarrs.StateAvailable})
+		w.WriteHeader(201)
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.ExternalId != "55" || tg.Status != "completed" {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillInvalidAPIKey(t *testing.T) {
+	f := newFake(t)
+	c := f.conn("c1", nil)
+	c.ApiKey = "wrong"
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, c))
+	if tg.Status != "failed" || !strings.Contains(tg.Message, "401") || strings.Contains(tg.Message, "wrong") {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestFulfillTurnedDownByStreamingRule(t *testing.T) {
+	f := newFake(t)
+	f.onApprove = func(w http.ResponseWriter, id int64) bool {
+		a := f.find(id)
+		a.State = holyarrs.StateTurnedDown
+		reply(w, 200, map[string]any{"ask": a, "notice": "Skipped: it streams on Netflix."})
+		return true
+	}
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", nil)))
+	if tg.Status != "failed" || tg.ExternalId != "101" || !strings.Contains(tg.Message, "Netflix") {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func checkStatus(t *testing.T, refs []*pluginv1.TargetRef, conns ...*pluginv1.RouterConnection) []*pluginv1.TargetStatus {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := New().CheckStatus(ctx, &pluginv1.CheckStatusRequest{Targets: refs, Connections: conns})
 	if err != nil {
 		t.Fatalf("CheckStatus: %v", err)
 	}
-	if len(resp.GetStatuses()) != 2 {
-		t.Fatalf("want 2 statuses (missing connection skipped), got %d", len(resp.GetStatuses()))
-	}
-	got := map[string]string{}
-	for _, st := range resp.GetStatuses() {
-		got[st.GetQuality()] = st.GetStatus()
-	}
-	if got["1080p"] != "downloading" || got["2160p"] != "completed" {
-		t.Fatalf("status mapping wrong: %+v", got)
-	}
+	return resp.Statuses
 }
 
-func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
-	const hdItem = `{"size":1000,"sizeLeft":250,"status":"downloading","estimatedCompletionTime":"2026-09-28T12:00:00.000Z","downloadId":"hd"}`
-	const uhdItem = `{"size":4000,"sizeLeft":4000,"status":"paused","estimatedCompletionTime":null,"downloadId":"uhd"}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/request/5": // HD, downloading
-			w.Write([]byte(`{"id":5,"status":2,"is4k":false,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
-		case "/api/v1/request/6": // 4K, downloading: reads downloadStatus4k
-			w.Write([]byte(`{"id":6,"status":2,"is4k":true,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
-		case "/api/v1/request/7": // available: a leftover queue item reports nothing
-			w.Write([]byte(`{"id":7,"status":2,"is4k":false,"media":{"status":5,"downloadStatus":[` + hdItem + `]}}`))
-		case "/api/v1/request/8": // queued, nothing in the queue
-			w.Write([]byte(`{"id":8,"status":2,"is4k":false,"media":{"status":2,"downloadStatus":[],"downloadStatus4k":[]}}`))
-		default:
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
+func TestCheckStatusMapsEachAsk(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 1, Kind: "movie", State: holyarrs.StateApproved, TitleID: ptr(int64(5)), Step: &holyarrs.Step{Kind: "downloading"}})
+	f.addAsk(holyarrs.Ask{ID: 2, Kind: "movie", State: holyarrs.StateAvailable})
+	f.addAsk(holyarrs.Ask{ID: 3, Kind: "movie", State: holyarrs.StateTurnedDown})
+	f.addAsk(holyarrs.Ask{ID: 4, Kind: "show", State: holyarrs.StateApproved, TitleID: ptr(int64(5)), Step: &holyarrs.Step{Kind: "not_out"}})
+	refs := []*pluginv1.TargetRef{
+		{Quality: "1080p", ConnectionId: "c1", ExternalId: "1"},
+		{Quality: "2160p", ConnectionId: "c1", ExternalId: "2"},
+		{Quality: "1080p", ConnectionId: "c2", ExternalId: "3"},
+		{Quality: "1080p", ConnectionId: "c3", ExternalId: "4"},
+		{Quality: "1080p", ConnectionId: "missing", ExternalId: "1"},
+		{Quality: "1080p", ConnectionId: "c1", ExternalId: ""},
+	}
+	sts := checkStatus(t, refs, f.conn("c1", nil), f.conn("c2", nil), f.conn("c3", nil))
+	want := []string{"downloading", "completed", "failed", "queued"}
+	if len(sts) != len(want) {
+		t.Fatalf("statuses = %+v", sts)
+	}
+	for i, st := range sts {
+		if st.Status != want[i] || st.Quality != refs[i].Quality || st.ConnectionId != refs[i].ConnectionId {
+			t.Fatalf("status %d = %+v, want %s", i, st, want[i])
 		}
-	}))
-	defer srv.Close()
-
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request: &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets: []*pluginv1.TargetRef{
-			{Quality: "hd", ConnectionId: "c1", ExternalId: "5"},
-			{Quality: "uhd", ConnectionId: "c1", ExternalId: "6"},
-			{Quality: "available", ConnectionId: "c1", ExternalId: "7"},
-			{Quality: "idle", ConnectionId: "c1", ExternalId: "8"},
-		},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-	})
-	if err != nil {
-		t.Fatalf("CheckStatus: %v", err)
 	}
-	byQuality := map[string]*pluginv1.TargetStatus{}
-	for _, st := range resp.GetStatuses() {
-		byQuality[st.GetQuality()] = st
-	}
-	if len(byQuality) != 4 {
-		t.Fatalf("want 4 statuses, got %d", len(byQuality))
-	}
-
-	hd := byQuality["hd"].GetProgress()
-	if hd == nil || hd.GetPhase() != "downloading" || hd.GetBytesTotal() != 1000 || hd.GetBytesLeft() != 250 || hd.GetDownloads() != 1 {
-		t.Fatalf("hd progress: %+v", hd)
-	}
-	if want := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC); !hd.GetEstimatedCompletion().AsTime().Equal(want) {
-		t.Fatalf("hd eta: want %v got %v", want, hd.GetEstimatedCompletion().AsTime())
-	}
-
-	if st := byQuality["uhd"]; st.GetStatus() != "downloading" {
-		t.Fatalf("4K status: want downloading, got %q", st.GetStatus())
-	}
-	uhd := byQuality["uhd"].GetProgress()
-	if uhd == nil || uhd.GetPhase() != "paused" || uhd.GetBytesTotal() != 4000 || uhd.GetBytesLeft() != 4000 || uhd.GetDownloads() != 1 {
-		t.Fatalf("4K progress should come from downloadStatus4k: %+v", uhd)
-	}
-	if uhd.GetEstimatedCompletion() != nil {
-		t.Fatalf("4K eta: want unset, got %v", uhd.GetEstimatedCompletion())
-	}
-
-	if st := byQuality["available"]; st.GetStatus() != "completed" || st.GetProgress() != nil {
-		t.Fatalf("completed target must not carry progress: %+v", st)
-	}
-	if st := byQuality["idle"]; st.GetStatus() != "queued" || st.GetProgress() != nil {
-		t.Fatalf("queued target with an empty queue must not carry progress: %+v", st)
+	if sts[3].Wording.GetLabel() != "Not out yet" {
+		t.Fatalf("wording = %+v", sts[3].Wording)
 	}
 }
 
-// A held-back season pack, listed per episode without a downloadId, counts
-// once. Its release title is only a dedupe key and never reaches the host.
-func TestCheckStatusCountsHeldBackPackOnceWithoutSendingItsTitle(t *testing.T) {
-	const title = "Example.Show.S03.1080p.WEB-DL"
-	const pending = `{"size":9000,"sizeLeft":9000,"status":"delay","estimatedCompletionTime":"1970-01-01T00:00:00.000Z","title":"` + title + `"}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/request/9" {
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-			return
-		}
-		w.Write([]byte(`{"id":9,"status":2,"is4k":false,"media":{"status":3,"downloadStatus":[` + pending + `,` + pending + `,` + pending + `]}}`))
-	}))
-	defer srv.Close()
-
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "tv", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets:     []*pluginv1.TargetRef{{Quality: "hd", ConnectionId: "c1", ExternalId: "9"}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-	})
-	if err != nil {
-		t.Fatalf("CheckStatus: %v", err)
-	}
-	if len(resp.GetStatuses()) != 1 {
-		t.Fatalf("want 1 status, got %d", len(resp.GetStatuses()))
-	}
-	p := resp.GetStatuses()[0].GetProgress()
-	if p == nil || p.GetPhase() != "queued" || p.GetBytesTotal() != 9000 || p.GetBytesLeft() != 9000 || p.GetDownloads() != 1 {
-		t.Fatalf("progress: want queued 9000/9000 over 1 download, got %+v", p)
-	}
-	wire, err := proto.Marshal(resp)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if bytes.Contains(wire, []byte(title)) {
-		t.Fatalf("response carries the release title: %s", prototext.Format(resp))
+func TestCheckStatusDeletedAskFails(t *testing.T) {
+	f := newFake(t)
+	sts := checkStatus(t, []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "77"}}, f.conn("c1", nil))
+	if len(sts) != 1 || sts[0].Status != "failed" || sts[0].ExternalStatus != "deleted" {
+		t.Fatalf("statuses = %+v", sts)
 	}
 }
 
-// Seerr tracks HD and 4K on one media record, in status and status4k. Each
-// target's status, external status and progress come from its own tier, so a
-// 4K target keeps downloading after the HD tier is available, and a 4K-only
-// request (HD tier Unknown) still reads as downloading.
-func TestCheckStatusReadsTheRequestTiersMediaStatus(t *testing.T) {
-	const hdList = `[{"size":1000,"sizeLeft":250,"status":"downloading","estimatedCompletionTime":"2026-09-28T12:00:00.000Z","downloadId":"hd"}]`
-	const uhdList = `[{"size":5000,"sizeLeft":3000,"status":"downloading","estimatedCompletionTime":"2026-09-28T14:00:00.000Z","downloadId":"uhd"}]`
+func TestCheckStatus404WithBadAuthIsNotDeletion(t *testing.T) {
+	f := newFake(t)
+	f.me["via"] = "local_network" // the key is not what got in
+	sts := checkStatus(t, []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "77"}}, f.conn("c1", nil))
+	if len(sts) != 0 {
+		t.Fatalf("an unconfirmed 404 must not fail the target: %+v", sts)
+	}
+}
+
+func TestCheckStatusTransientFailuresKeepTheLastStatus(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 1, Kind: "movie", State: holyarrs.StateAvailable})
+	f.onGet = func(w http.ResponseWriter, id int64) bool {
+		reply(w, 503, nil)
+		return true
+	}
+	down := &pluginv1.RouterConnection{Id: "down", BaseUrl: deadURL(t), ApiKey: testKey}
+	sts := checkStatus(t, []*pluginv1.TargetRef{
+		{Quality: "1080p", ConnectionId: "c1", ExternalId: "1"},
+		{Quality: "1080p", ConnectionId: "down", ExternalId: "1"},
+		{Quality: "2160p", ConnectionId: "down", ExternalId: "2"},
+	}, f.conn("c1", nil), down)
+	if len(sts) != 0 {
+		t.Fatalf("statuses = %+v", sts)
+	}
+}
+
+func TestCheckStatusRetriesApproval(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 1, Kind: "movie", State: holyarrs.StateAsked})
+	f.addAsk(holyarrs.Ask{ID: 2, Kind: "movie", State: holyarrs.StateAsked})
+	sts := checkStatus(t, []*pluginv1.TargetRef{
+		{Quality: "1080p", ConnectionId: "auto", ExternalId: "1"},
+		{Quality: "1080p", ConnectionId: "manual", ExternalId: "2"},
+	}, f.conn("auto", nil), f.conn("manual", map[string]any{"auto_approve": false}))
+	if len(sts) != 2 || sts[0].ExternalStatus != "approved/searching" || sts[1].ExternalStatus != "asked" {
+		t.Fatalf("statuses = %+v", sts)
+	}
+	if len(f.approves) != 1 || f.approves[0] != 1 {
+		t.Fatalf("approves = %v", f.approves)
+	}
+}
+
+func TestCheckStatusNeverApprovesATurnedDownAsk(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 1, Kind: "movie", State: holyarrs.StateTurnedDown})
+	sts := checkStatus(t, []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "1"}}, f.conn("c1", nil))
+	if len(sts) != 1 || sts[0].Status != "failed" || len(f.approves) != 0 {
+		t.Fatalf("statuses=%+v approves=%v", sts, f.approves)
+	}
+}
+
+func TestTestConnection(t *testing.T) {
 	cases := []struct {
-		name            string
-		is4k            bool
-		status          int
-		status4k        int
-		hdList, uhdList string
-		wantStatus      string
-		wantTotal       int64 // 0: no progress
-		wantLeft        int64
+		name  string
+		setup func(f *fake)
+		cfg   map[string]any
+		ok    bool
+		want  string
 	}{
-		{"4k/hd available, 4k processing", true, seerr.MediaStatusAvailable, seerr.MediaStatusProcessing, "[]", uhdList, "downloading", 5000, 3000},
-		{"4k/hd unknown, 4k processing", true, seerr.MediaStatusUnknown, seerr.MediaStatusProcessing, "[]", uhdList, "downloading", 5000, 3000},
-		{"4k/hd processing, 4k available", true, seerr.MediaStatusProcessing, seerr.MediaStatusAvailable, hdList, "[]", "completed", 0, 0},
-		{"hd/hd processing, 4k available", false, seerr.MediaStatusProcessing, seerr.MediaStatusAvailable, hdList, "[]", "downloading", 1000, 250},
-	}
-
-	bodies := map[string]string{}
-	var targets []*pluginv1.TargetRef
-	for i, c := range cases {
-		id := itoa(200 + i)
-		bodies["/api/v1/request/"+id] = fmt.Sprintf(`{"id":%s,"status":%d,"is4k":%t,"media":{"status":%d,"status4k":%d,"downloadStatus":%s,"downloadStatus4k":%s}}`,
-			id, seerr.StatusRequestApproved, c.is4k, c.status, c.status4k, c.hdList, c.uhdList)
-		targets = append(targets, &pluginv1.TargetRef{Quality: c.name, ConnectionId: "c1", ExternalId: id})
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := bodies[r.URL.Path]
-		if !ok {
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-			return
-		}
-		w.Write([]byte(body))
-	}))
-	defer srv.Close()
-
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets:     targets,
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
-	})
-	if err != nil {
-		t.Fatalf("CheckStatus: %v", err)
-	}
-	byQuality := map[string]*pluginv1.TargetStatus{}
-	for _, st := range resp.GetStatuses() {
-		byQuality[st.GetQuality()] = st
+		{"valid", nil, nil, true, "connected"},
+		{"4k valid", nil, map[string]any{"supports_4k": true}, true, "connected"},
+		{"missing approve", func(f *fake) { f.setPerms("ask") }, nil, false, "approve"},
+		{"approve not needed when off", func(f *fake) { f.setPerms("ask") }, map[string]any{"auto_approve": false}, true, "connected"},
+		{"missing ask_four_k", func(f *fake) { f.setPerms("ask", "approve") }, map[string]any{"supports_4k": true}, false, "ask_four_k"},
+		{"auto-approving account with approval off", func(f *fake) { f.setPerms("ask", "auto_approve") }, map[string]any{"auto_approve": false}, false, "auto_approve"},
+		{"anonymous", func(f *fake) { f.me["id"] = 0 }, nil, false, "did not authenticate"},
+		{"html", func(f *fake) {
+			f.onGet = nil
+			f.me = nil
+		}, nil, false, ""},
+		{"quality not offered", nil, map[string]any{"hd_quality": "own-x"}, false, "own-x"},
+		{"4k line on the main copy", func(f *fake) {
+			f.limit = map[string]any{"qualities": map[string]any{"movie": []map[string]any{{"id": "standard"}, {"id": "own-uhd", "extra": false}}}}
+		}, map[string]any{"supports_4k": true, "fourk_quality": "own-uhd"}, false, "main copy"},
 	}
 	for _, c := range cases {
-		st, ok := byQuality[c.name]
-		if !ok {
-			t.Errorf("%s: no status", c.name)
-			continue
-		}
-		tierStatus := c.status
-		if c.is4k {
-			tierStatus = c.status4k
-		}
-		if st.GetStatus() != c.wantStatus || st.GetExternalStatus() != itoa(tierStatus) {
-			t.Errorf("%s: want %s/%d, got %s/%s", c.name, c.wantStatus, tierStatus, st.GetStatus(), st.GetExternalStatus())
-		}
-		p := st.GetProgress()
-		switch {
-		case c.wantTotal == 0 && p != nil:
-			t.Errorf("%s: want no progress, got %+v", c.name, p)
-		case c.wantTotal != 0 && (p == nil || p.GetPhase() != "downloading" || p.GetBytesTotal() != c.wantTotal || p.GetBytesLeft() != c.wantLeft):
-			t.Errorf("%s: want downloading %d/%d, got %+v", c.name, c.wantLeft, c.wantTotal, p)
-		}
-	}
-}
-
-// An approved request whose media Seerr has at Processing or Partially
-// Available, with nothing in its tier's download list, is downloading without
-// progress. The host polls a downloading target every minute only once it has
-// reported progress, so this keeps an idle target on the regular cadence. The
-// other tier is Available with a download in its list, to show neither its
-// status nor its list is read instead.
-func TestCheckStatusDownloadingWithEmptyQueueReportsNoProgress(t *testing.T) {
-	const otherTier = `[{"size":1000,"sizeLeft":250,"status":"downloading","estimatedCompletionTime":"2026-09-28T12:00:00.000Z","downloadId":"other"}]`
-	type tc struct {
-		name        string
-		is4k        bool
-		mediaStatus int
-		ownList     string // "" leaves the tier's list out of the JSON
-	}
-	var cases []tc
-	for _, is4k := range []bool{false, true} {
-		for _, mediaStatus := range []int{seerr.MediaStatusProcessing, seerr.MediaStatusPartiallyAvailable} {
-			for _, ownList := range []string{"", "[]", "null"} {
-				cases = append(cases, tc{
-					name:        fmt.Sprintf("is4k=%t/media=%d/list=%q", is4k, mediaStatus, ownList),
-					is4k:        is4k,
-					mediaStatus: mediaStatus,
-					ownList:     ownList,
-				})
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t)
+			if c.setup != nil {
+				c.setup(f)
 			}
-		}
+			resp, err := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: f.conn("c1", c.cfg)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Ok != c.ok || !strings.Contains(resp.Message, c.want) {
+				t.Fatalf("resp = %+v", resp)
+			}
+		})
 	}
+}
 
-	bodies := map[string]string{}
-	var targets []*pluginv1.TargetRef
-	for i, c := range cases {
-		id := itoa(100 + i)
-		ownKey, otherKey := "downloadStatus", "downloadStatus4k"
-		status, status4k := c.mediaStatus, seerr.MediaStatusAvailable
-		if c.is4k {
-			ownKey, otherKey = otherKey, ownKey
-			status, status4k = status4k, status
-		}
-		media := fmt.Sprintf(`"status":%d,"status4k":%d,%q:%s`, status, status4k, otherKey, otherTier)
-		if c.ownList != "" {
-			media += fmt.Sprintf(`,%q:%s`, ownKey, c.ownList)
-		}
-		bodies["/api/v1/request/"+id] = fmt.Sprintf(`{"id":%s,"status":%d,"is4k":%t,"media":{%s}}`, id, seerr.StatusRequestApproved, c.is4k, media)
-		targets = append(targets, &pluginv1.TargetRef{Quality: c.name, ConnectionId: "c1", ExternalId: id})
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, ok := bodies[r.URL.Path]
-		if !ok {
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-			return
-		}
-		w.Write([]byte(body))
-	}))
-	defer srv.Close()
-
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets:     targets,
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
+func TestTestConnectionRejectsHTMLAndBadURLs(t *testing.T) {
+	html := newFake(t)
+	html.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>Sign in</html>"))
 	})
-	if err != nil {
-		t.Fatalf("CheckStatus: %v", err)
+	resp, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: html.conn("c1", nil)})
+	if resp.Ok || !strings.Contains(resp.Message, "not the expected JSON") {
+		t.Fatalf("html: %+v", resp)
 	}
-	if len(resp.GetStatuses()) != len(cases) {
-		t.Fatalf("want %d statuses, got %d", len(cases), len(resp.GetStatuses()))
-	}
-	for _, st := range resp.GetStatuses() {
-		if st.GetStatus() != "downloading" {
-			t.Errorf("%s: status want downloading, got %q", st.GetQuality(), st.GetStatus())
-		}
-		if st.GetProgress() != nil {
-			t.Errorf("%s: want no progress, got %+v", st.GetQuality(), st.GetProgress())
+	for _, u := range []string{"", "ftp://x", "http://user:pw@host", "http://host/?a=b", "holyarrs:8080"} {
+		resp, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: &pluginv1.RouterConnection{BaseUrl: u, ApiKey: "k"}})
+		if resp.Ok {
+			t.Fatalf("%q accepted", u)
 		}
 	}
 }
 
-func TestCheckStatus404MapsToFailed(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/request/77" {
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"message":"not found"}`))
-			return
+func TestValidate(t *testing.T) {
+	f := newFake(t)
+	resp, _ := New().Validate(context.Background(), &pluginv1.ValidateRequest{Connection: f.conn("c1", nil)})
+	if len(resp.FieldErrors) != 0 || resp.FormError != "" {
+		t.Fatalf("clean config: %+v", resp)
+	}
+	resp, _ = New().Validate(context.Background(), &pluginv1.ValidateRequest{Connection: f.conn("c1", map[string]any{"hd_quality": "own-nope", "supports_4k": "maybe"})})
+	if resp.FieldErrors["hd_quality"] == "" || resp.FieldErrors["supports_4k"] == "" {
+		t.Fatalf("errors = %+v", resp.FieldErrors)
+	}
+	// Unreachable HolyArrs: format checks only, never blocks a valid save.
+	down := &pluginv1.RouterConnection{BaseUrl: deadURL(t), ApiKey: "k"}
+	resp, _ = New().Validate(context.Background(), &pluginv1.ValidateRequest{Connection: down})
+	if len(resp.FieldErrors) != 0 || resp.FormError != "" {
+		t.Fatalf("unreachable: %+v", resp)
+	}
+	resp, _ = New().Validate(context.Background(), &pluginv1.ValidateRequest{Connection: &pluginv1.RouterConnection{BaseUrl: "nope://x"}})
+	if resp.FormError == "" {
+		t.Fatal("bad base URL accepted")
+	}
+}
+
+func TestListConfigOptions(t *testing.T) {
+	f := newFake(t)
+	f.limit = map[string]any{"qualities": map[string]any{
+		"movie": []map[string]any{{"id": "standard", "name": "HD"}, {"id": "4k", "extra": true}, {"id": "own-remux", "name": "Remux", "extra": true}},
+		"show":  []map[string]any{{"id": "standard", "name": "HD"}, {"id": "4k", "extra": true}},
+	}}
+	resp, _ := New().ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{Connection: f.conn("c1", nil)})
+	got := func(field string) (out []string) {
+		for _, o := range resp.OptionsByField[field].GetOptions() {
+			if o.Value == "" {
+				t.Fatal("empty option value")
+			}
+			out = append(out, o.Value+"="+o.Label)
 		}
-		http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	resp, err := New().CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
-		Request: &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "1"}},
-		Targets: []*pluginv1.TargetRef{
-			{Quality: "1080p", ConnectionId: "c1", ExternalId: "77"},
-		},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, false)},
-	})
-	if err != nil {
-		t.Fatalf("CheckStatus: %v", err)
+		return out
 	}
-	if len(resp.GetStatuses()) != 1 {
-		t.Fatalf("404 should yield a failed status, not a skip: got %d statuses", len(resp.GetStatuses()))
+	if h := strings.Join(got("hd_quality"), ","); h != "standard=HD,own-remux=Remux (movies only)" {
+		t.Fatalf("hd options = %s", h)
 	}
-	st := resp.GetStatuses()[0]
-	if st.GetStatus() != "failed" || st.GetMessage() == "" {
-		t.Fatalf("404 should map to failed with a message, got %+v", st)
+	if u := strings.Join(got("fourk_quality"), ","); u != "4k=4K,own-remux=Remux (movies only)" {
+		t.Fatalf("4k options = %s", u)
+	}
+	empty, _ := New().ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{Connection: &pluginv1.RouterConnection{BaseUrl: deadURL(t), ApiKey: "k"}})
+	if len(empty.OptionsByField) != 0 {
+		t.Fatal("unreachable HolyArrs must give no options")
 	}
 }
 
-func TestTestConnectionUsesAuthMe(t *testing.T) {
-	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/auth/me" {
-			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
-			return
-		}
-		w.Write([]byte(`{"id":1,"email":"owner@example.com"}`))
-	}))
-	defer ok.Close()
-	res, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{
-		Connection: conn(t, "c1", ok.URL, false),
-	})
-	if !res.GetOk() {
-		t.Fatalf("want ok, got %+v", res)
+func TestFulfillWithoutAnAPIKeyFailsAtOnce(t *testing.T) {
+	f := newFake(t)
+	c := f.conn("c1", nil)
+	c.ApiKey = " "
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, c))
+	if tg.Status != "failed" || tg.Message != "the connection has no API key" {
+		t.Fatalf("target = %+v", tg)
 	}
-
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(`{"message":"unauthorized"}`))
-	}))
-	defer bad.Close()
-	res, _ = New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{
-		Connection: conn(t, "c1", bad.URL, false),
-	})
-	if res.GetOk() || res.GetMessage() == "" {
-		t.Fatalf("want not-ok with message, got %+v", res)
-	}
-
-	// A 200 from a login wall / proxy with a non-user body must NOT pass.
-	wall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`<html>login</html>`))
-	}))
-	defer wall.Close()
-	res, _ = New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{
-		Connection: conn(t, "c1", wall.URL, false),
-	})
-	if res.GetOk() || res.GetMessage() == "" {
-		t.Fatalf("want not-ok for 200 login-wall body, got %+v", res)
-	}
-}
-
-func TestFulfillMappedUsesExistingSeerrUser(t *testing.T) {
-	var createCalled bool
-	var reqBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodGet:
-			w.Write([]byte(`{"results":[{"id":7,"email":"bob@example.com","permissions":32}]}`))
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodPost:
-			createCalled = true
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":99}`))
-		case r.URL.Path == "/api/v1/request":
-			_ = json.NewDecoder(r.Body).Decode(&reqBody)
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":55,"status":2,"media":{"status":3,"tmdbId":42}}`))
-		}
-	}))
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped"})
-	resp, err := (&Server{}).Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "bob@example.com"},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p", Is4K: false}},
-		Connections: []*pluginv1.RouterConnection{{Id: "c1", BaseUrl: srv.URL, ApiKey: "k", Config: cfg}},
-	})
-	if err != nil {
-		t.Fatalf("Fulfill: %v", err)
-	}
-	if createCalled {
-		t.Fatalf("must reuse existing user, not create")
-	}
-	if int(reqBody["userId"].(float64)) != 7 {
-		t.Fatalf("request userId = %v, want 7", reqBody["userId"])
-	}
-	if len(resp.GetTargets()) != 1 || resp.GetTargets()[0].GetStatus() != "queued" {
-		t.Fatalf("targets = %+v", resp.GetTargets())
-	}
-}
-
-func newUserCreateStub(t *testing.T, createBody *map[string]any, createResp string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodGet:
-			w.Write([]byte(`{"results":[]}`)) // no existing user -> create
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodPost:
-			_ = json.NewDecoder(r.Body).Decode(createBody)
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(createResp))
-		case r.URL.Path == "/api/v1/request":
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":55,"status":2,"media":{"status":3,"tmdbId":42}}`))
-		}
-	}))
-}
-
-func mustFulfill(t *testing.T, baseURL string, cfg *structpb.Struct, qs []*pluginv1.RequestedQuality) {
-	t.Helper()
-	if _, err := (&Server{}).Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "new@example.com"},
-		Qualities:   qs,
-		Connections: []*pluginv1.RouterConnection{{Id: "c1", BaseUrl: baseURL, ApiKey: "k", Config: cfg}},
-	}); err != nil {
-		t.Fatalf("Fulfill: %v", err)
-	}
-}
-
-func TestFulfillMappedCreatesMissingUserWithPermissions(t *testing.T) {
-	var createBody map[string]any
-	srv := newUserCreateStub(t, &createBody, `{"id":99,"email":"new@example.com"}`)
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "auto_approve": true})
-	mustFulfill(t, srv.URL, cfg, []*pluginv1.RequestedQuality{{Id: "1080p"}})
-
-	if createBody["email"] != "new@example.com" {
-		t.Fatalf("create email = %v", createBody["email"])
-	}
-	if got := int(createBody["permissions"].(float64)); got != seerr.PermRequest|seerr.PermAutoApprove {
-		t.Fatalf("permissions = %d, want %d (REQUEST|AUTO_APPROVE)", got, seerr.PermRequest|seerr.PermAutoApprove)
-	}
-}
-
-func TestFulfillMappedGrants4KWhenRequestHas4K(t *testing.T) {
-	var createBody map[string]any
-	srv := newUserCreateStub(t, &createBody, `{"id":99}`)
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "auto_approve": true, "supports_4k": true})
-	mustFulfill(t, srv.URL, cfg, []*pluginv1.RequestedQuality{{Id: "1080p"}, {Id: "2160p", Is4K: true}})
-
-	want := seerr.PermRequest | seerr.PermRequest4K | seerr.PermAutoApprove | seerr.PermAutoApprove4K
-	if got := int(createBody["permissions"].(float64)); got != want {
-		t.Fatalf("permissions = %d, want %d (incl 4K)", got, want)
-	}
-}
-
-func TestFulfillMappedAutoApproveOffGrantsRequestOnly(t *testing.T) {
-	var createBody map[string]any
-	srv := newUserCreateStub(t, &createBody, `{"id":99}`)
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped"})
-	mustFulfill(t, srv.URL, cfg, []*pluginv1.RequestedQuality{{Id: "1080p"}})
-
-	if got := int(createBody["permissions"].(float64)); got != seerr.PermRequest {
-		t.Fatalf("permissions = %d, want %d (REQUEST only)", got, seerr.PermRequest)
-	}
-}
-
-func TestFulfillFallsBackToAdminOnResolveFailure(t *testing.T) {
-	var reqBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodGet:
-			w.WriteHeader(http.StatusInternalServerError)
-		case r.URL.Path == "/api/v1/request":
-			_ = json.NewDecoder(r.Body).Decode(&reqBody)
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":55,"status":2,"media":{"status":3,"tmdbId":42}}`))
-		}
-	}))
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped"})
-	_, err := (&Server{}).Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "bob@example.com"},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}},
-		Connections: []*pluginv1.RouterConnection{{Id: "c1", BaseUrl: srv.URL, ApiKey: "k", Config: cfg}},
-	})
-	if err != nil {
-		t.Fatalf("Fulfill: %v", err)
-	}
-	if _, ok := reqBody["userId"]; ok {
-		t.Fatalf("admin fallback must omit userId, got %v", reqBody["userId"])
-	}
-}
-
-func TestFulfillRequireMappedUserFailsWhenUnmapped(t *testing.T) {
-	requestCalled := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodGet:
-			w.Write([]byte(`{"results":[]}`))
-		case r.URL.Path == "/api/v1/user" && r.Method == http.MethodPost:
-			w.WriteHeader(http.StatusInternalServerError)
-		case r.URL.Path == "/api/v1/request":
-			requestCalled = true
-			w.WriteHeader(http.StatusCreated)
-		}
-	}))
-	defer srv.Close()
-
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "require_mapped_user": true})
-	resp, err := (&Server{}).Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "bob@example.com"},
-		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}},
-		Connections: []*pluginv1.RouterConnection{{Id: "c1", BaseUrl: srv.URL, ApiKey: "k", Config: cfg}},
-	})
-	if err != nil {
-		t.Fatalf("Fulfill: %v", err)
-	}
-	if requestCalled {
-		t.Fatalf("require_mapped_user on: must NOT submit the request when the user can't be mapped")
-	}
-	if resp.GetMessage() == "" || len(resp.GetTargets()) != 0 {
-		t.Fatalf("want a request-level failure message and no targets, got msg=%q targets=%d", resp.GetMessage(), len(resp.GetTargets()))
-	}
-}
-
-// With no server picked, Validate has nothing to check, and a Seerr that cannot
-// be reached gives the server selects no dynamic options.
-func TestListConfigOptionsAndValidateWithNoServerPicks(t *testing.T) {
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
-	opts, err := New().ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{
-		Connection: conn(t, "c1", closed.URL, false),
-	})
-	if err != nil || len(opts.GetOptionsByField()) != 0 {
-		t.Fatalf("want empty options, got %+v err=%v", opts.GetOptionsByField(), err)
-	}
-	val, err := New().Validate(context.Background(), &pluginv1.ValidateRequest{
-		Connection: conn(t, "c1", closed.URL, false),
-	})
-	if err != nil || len(val.GetFieldErrors()) != 0 || val.GetFormError() != "" {
-		t.Fatalf("want empty validate, got %+v err=%v", val, err)
+	if creates, _, lists := f.counts(); creates != 0 || lists != 0 {
+		t.Fatal("nothing may be sent without a key")
 	}
 }
