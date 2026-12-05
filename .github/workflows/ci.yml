@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOWORK: off
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -22,17 +25,84 @@ jobs:
       - name: Configure module resolution
         run: |
           go env -w GOPROXY=direct
-          go env -w GOPRIVATE=github.com/Silo-Server/*,github.com/Silo-Community/*
-          go env -w GONOSUMDB=github.com/Silo-Server/*,github.com/Silo-Community/*
+          go env -w GOPRIVATE=github.com/Silo-Server/*
+          go env -w GONOSUMDB=github.com/Silo-Server/*
 
-      - name: Reject committed local SDK replaces
+      - name: Reject committed local module replaces
         run: |
-          if grep -Eq '^replace github.com/Silo-Server/silo-plugin-sdk => /' go.mod; then
-            echo "go.mod contains a machine-local silo-plugin-sdk replace."
+          if grep -Eq '=>\s*(\.|/)' go.mod; then
+            echo "go.mod contains a machine-local replace directive."
             exit 1
           fi
 
-      - name: Run tests
-        env:
-          GOWORK: off
+      - name: Reject committed credentials
+        run: |
+          # HolyArrs API keys start with hak_, plugin tokens with hap_.
+          if git grep -nE '\b(hak|hap)_[A-Za-z0-9]{16,}' -- . ':!*_test.go'; then
+            echo "A HolyArrs API key or token is committed."
+            exit 1
+          fi
+          if git ls-files | grep -Eq '(^|/)\.env($|\.)|credentials\.json$'; then
+            echo "A credentials file is committed."
+            exit 1
+          fi
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt on:"; echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Validate manifest
+        run: |
+          jq -e '.plugin_id == "silo.requests.holyarrs" and .checksum == "__CHECKSUM__"
+            and ([.supported_platforms[] | "\(.os)/\(.arch)"] | sort == ["darwin/arm64","linux/amd64","linux/arm64"])
+            and (.capabilities | length == 1) and .capabilities[0].type == "request_router.v1"' manifest.json
+          # The SDK loader runs in TestEmbeddedManifestLoads.
+
+      - name: Test
         run: go test ./...
+
+      - name: Test with the race detector
+        run: go test -race ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+
+      - name: Configure module resolution
+        run: |
+          go env -w GOPROXY=direct
+          go env -w GOPRIVATE=github.com/Silo-Server/*
+          go env -w GONOSUMDB=github.com/Silo-Server/*
+
+      - name: Build plugin binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          version=$(jq -r '.version' manifest.json)
+          binary="plugin-${GOOS}-${GOARCH}"
+          go build -trimpath -ldflags="-s -w -X main.version=${version}" -o "dist/${binary}" .
+          test -s "dist/${binary}"

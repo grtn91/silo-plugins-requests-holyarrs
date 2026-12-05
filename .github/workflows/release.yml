@@ -56,8 +56,35 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-  build:
+  test:
     needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+
+      - name: Configure module resolution
+        run: |
+          go env -w GOPROXY=direct
+          go env -w GOPRIVATE=github.com/Silo-Server/*
+          go env -w GONOSUMDB=github.com/Silo-Server/*
+
+      - name: Test
+        env:
+          GOWORK: off
+        run: go test -race ./...
+
+      - name: Check the tag matches the manifest
+        run: |
+          test "$(jq -r '.version' manifest.json)" = "${{ needs.version.outputs.version }}"
+
+  build:
+    needs: [version, test]
     strategy:
       matrix:
         include:
@@ -83,13 +110,13 @@ jobs:
       - name: Configure module resolution
         run: |
           go env -w GOPROXY=direct
-          go env -w GOPRIVATE=github.com/Silo-Server/*,github.com/Silo-Community/*
-          go env -w GONOSUMDB=github.com/Silo-Server/*,github.com/Silo-Community/*
+          go env -w GOPRIVATE=github.com/Silo-Server/*
+          go env -w GONOSUMDB=github.com/Silo-Server/*
 
       - name: Reject committed local SDK replaces
         run: |
-          if grep -Eq '^replace github.com/Silo-Server/silo-plugin-sdk => /' go.mod; then
-            echo "go.mod contains a machine-local silo-plugin-sdk replace."
+          if grep -Eq '=>\s*(\.|/)' go.mod; then
+            echo "go.mod contains a machine-local replace directive."
             exit 1
           fi
 
@@ -149,19 +176,3 @@ jobs:
             release/plugin-darwin-arm64
             release/checksums.txt
           generate_release_notes: true
-
-      - name: Notify approved community catalog
-        env:
-          DISPATCH_TOKEN: ${{ secrets.SILO_PLUGINS_DISPATCH_TOKEN }}
-        run: |
-          if [ -z "$DISPATCH_TOKEN" ]; then
-            echo "SILO_PLUGINS_DISPATCH_TOKEN is not set; skipping catalog dispatch."
-            exit 0
-          fi
-          curl --fail --silent --show-error \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/Silo-Community/silo-plugins/dispatches \
-            -d "$(printf '{"event_type":"plugin_release_published","client_payload":{"repo":"Silo-Community/silo-plugins-requests-seerr","tag":"%s"}}' "${{ needs.version.outputs.tag }}")"
