@@ -1,6 +1,6 @@
 {
   "plugin_id": "silo.requests.holyarrs",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "presentation": {
@@ -56,7 +56,7 @@
         {
           "key": "connection",
           "title": "HolyArrs",
-          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"auto_approve\":{\"type\":\"boolean\"},\"hd_quality\":{\"type\":\"string\"},\"fourk_quality\":{\"type\":\"string\"}}}",
+          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"auto_approve\":{\"type\":\"boolean\"},\"hd_quality\":{\"type\":\"string\"},\"fourk_quality\":{\"type\":\"string\"},\"movie_pick_rules\":{\"type\":\"string\"},\"show_pick_rules\":{\"type\":\"string\"}}}",
           "admin_form": {
             "submit_label": "Save connection",
             "fields": [
@@ -109,6 +109,34 @@
                     ]
                   }
                 ]
+              },
+              {
+                "key": "movie_pick_rules",
+                "label": "Pick rules for HD movies",
+                "control": "ADMIN_FORM_CONTROL_SELECT",
+                "default_value": "default",
+                "dynamic_options": true,
+                "description": "The HolyArrs Pick rules (quality profile) HD movies requests are approved with. Lists HolyArrs' Pick rules for movies; listing them needs the manage_library permission. HolyArrs default uses its request settings. Applied only when the plugin approves the request, so the HolyArrs account must not have the auto_approve permission. 4K requests always use HolyArrs' 4K Pick rules; for another 4K profile, add a quality kept as its own copy in HolyArrs and pick it as the 4K quality. Silo request routes can override this per rule.",
+                "options": [
+                  {
+                    "value": "default",
+                    "label": "HolyArrs default"
+                  }
+                ]
+              },
+              {
+                "key": "show_pick_rules",
+                "label": "Pick rules for HD series",
+                "control": "ADMIN_FORM_CONTROL_SELECT",
+                "default_value": "default",
+                "dynamic_options": true,
+                "description": "The HolyArrs Pick rules (quality profile) HD series requests are approved with. Lists HolyArrs' Pick rules for series; listing them needs the manage_library permission. HolyArrs default uses its request settings. Applied only when the plugin approves the request, so the HolyArrs account must not have the auto_approve permission. 4K requests always use HolyArrs' 4K Pick rules; for another 4K profile, add a quality kept as its own copy in HolyArrs and pick it as the 4K quality. Silo request routes can override this per rule.",
+                "options": [
+                  {
+                    "value": "default",
+                    "label": "HolyArrs default"
+                  }
+                ]
               }
             ],
             "sections": [
@@ -127,6 +155,17 @@
                 "field_keys": [
                   "hd_quality",
                   "fourk_quality"
+                ]
+              },
+              {
+                "key": "pick_rules",
+                "title": "Pick rules (quality profiles)",
+                "description": "Which HolyArrs Pick rules HD requests are approved with. Leave on HolyArrs default to use HolyArrs' request settings. In a Silo routing rule, set only the field for that rule's media type.",
+                "collapsible": true,
+                "collapsed_default": true,
+                "field_keys": [
+                  "movie_pick_rules",
+                  "show_pick_rules"
                 ]
               }
             ]

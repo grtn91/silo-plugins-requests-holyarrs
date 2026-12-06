@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -108,4 +109,51 @@ func qualityErrors(l *holyarrs.Limit, conn Connection) map[string]string {
 		}
 	}
 	return out
+}
+
+// pickRulesOptions builds the Pick rules selects: "HolyArrs default" first,
+// then every set of rules that fits the field's kind, by id.
+func pickRulesOptions(rules []holyarrs.PickRules) map[string]*pluginv1.ConfigOptionList {
+	out := map[string]*pluginv1.ConfigOptionList{}
+	for _, f := range pickRulesFields {
+		list := &pluginv1.ConfigOptionList{Options: []*pluginv1.ConfigOption{{Value: pickRulesDefault, Label: "HolyArrs default"}}}
+		for _, p := range rules {
+			if p.ID > 0 && p.Fits(f.kind) {
+				list.Options = append(list.Options, &pluginv1.ConfigOption{Value: strconv.FormatInt(p.ID, 10), Label: p.Name})
+			}
+		}
+		out[f.key] = list
+	}
+	return out
+}
+
+// pickRulesErrors checks each chosen Pick rules id against HolyArrs': it must
+// exist and fit the field's kind. HolyArrs would otherwise refuse the
+// approval and put the request back to waiting.
+func pickRulesErrors(rules []holyarrs.PickRules, conn Connection) map[string]string {
+	out := map[string]string{}
+	for _, f := range pickRulesFields {
+		id := conn.PickRules[f.kind]
+		if id == 0 {
+			continue
+		}
+		var found *holyarrs.PickRules
+		for i := range rules {
+			if rules[i].ID == id {
+				found = &rules[i]
+			}
+		}
+		switch {
+		case found == nil:
+			out[f.key] = fmt.Sprintf("%s: HolyArrs has no Pick rules with id %d", f.key, id)
+		case !found.Fits(f.kind):
+			out[f.key] = fmt.Sprintf("%s: HolyArrs' Pick rules %q are not for %ss", f.key, found.Name, f.kind)
+		}
+	}
+	return out
+}
+
+// hasPickRules reports whether the connection picks any Pick rules.
+func (c Connection) hasPickRules() bool {
+	return len(c.PickRules) > 0
 }

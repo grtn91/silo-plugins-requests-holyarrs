@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -225,12 +226,16 @@ func fulfillOne(ctx context.Context, conn Connection, q *pluginv1.RequestedQuali
 		}
 	}
 
+	rules := conn.PickRulesFor(ask)
 	if ask.State == holyarrs.StateAsked && conn.AutoApprove {
 		var note string
-		ask, note = approve(ctx, client, ask)
+		ask, note = approve(ctx, client, ask, rules)
 		if note != "" {
 			notes = append(notes, note)
 		}
+	} else if rules != 0 && ask.State != holyarrs.StateAsked && ask.State != holyarrs.StateTurnedDown {
+		// Said, not hidden: the request runs on the rules it was approved with.
+		notes = append(notes, rulesNotApplied(rules))
 	}
 	mapped := holyarrs.MapStatus(ask)
 	target.ExternalId = strconv.FormatInt(ask.ID, 10)
@@ -265,9 +270,11 @@ func askFits(res *holyarrs.AskResult, m holyarrs.Match) bool {
 // returns the ask as it now stands and a note when approval did not happen.
 // Only asks seen waiting are approved: HolyArrs' approve route also
 // re-approves turned-down asks, which would overrule a refusal.
-func approve(ctx context.Context, client *holyarrs.Client, ask *holyarrs.Ask) (*holyarrs.Ask, string) {
+//
+// rules is the Pick rules id to approve with (0: HolyArrs' request settings).
+func approve(ctx context.Context, client *holyarrs.Client, ask *holyarrs.Ask, rules int64) (*holyarrs.Ask, string) {
 	actx, cancel := withBudget(ctx, maxWrite, 2.0/3)
-	res, err := client.ApproveAsk(actx, ask.ID)
+	res, err := client.ApproveAsk(actx, ask.ID, holyarrs.ApproveBody{PickRulesID: rules})
 	cancel()
 	if err == nil && res.Ask.ID == ask.ID {
 		if n := strings.TrimSpace(res.Notice); n != "" {
@@ -282,6 +289,9 @@ func approve(ctx context.Context, client *holyarrs.Client, ask *holyarrs.Ask) (*
 	rcancel()
 	if gerr == nil && fresh.ID == ask.ID {
 		if fresh.State != holyarrs.StateAsked {
+			if rules != 0 && fresh.State != holyarrs.StateTurnedDown {
+				return fresh, rulesNotApplied(rules)
+			}
 			return fresh, ""
 		}
 		ask = fresh
@@ -291,6 +301,12 @@ func approve(ctx context.Context, client *holyarrs.Client, ask *holyarrs.Ask) (*
 		why = holyarrs.Describe(err)
 	}
 	return ask, "created in HolyArrs but not approved yet (" + why + "); approval is retried on the next status check"
+}
+
+// rulesNotApplied says chosen Pick rules could not be applied because
+// HolyArrs had approved the request before the plugin could.
+func rulesNotApplied(rules int64) string {
+	return fmt.Sprintf("Pick rules %d were not applied: HolyArrs had already approved this request (auto-approval or an existing request), so it uses the rules it was approved with", rules)
 }
 
 // CheckStatus reads each target's ask and maps its state back. A waiting ask
@@ -374,7 +390,7 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		if budget(ctx, time.Hour, 1) < 15*time.Second {
 			break
 		}
-		ask, note := approve(ctx, p.cs.client, p.ask)
+		ask, note := approve(ctx, p.cs.client, p.ask, p.cs.conn.PickRulesFor(p.ask))
 		ref := &pluginv1.TargetRef{Quality: statuses[p.slot].GetQuality(), ConnectionId: statuses[p.slot].GetConnectionId()}
 		var notes []string
 		if note != "" {
@@ -436,7 +452,24 @@ func (s *Server) TestConnection(ctx context.Context, req *pluginv1.TestConnectio
 	if errs := qualityErrors(limit, conn); len(errs) > 0 {
 		return failed(joinFieldErrors(errs))
 	}
-	return &pluginv1.TestConnectionResponse{Ok: true, Message: fmt.Sprintf("connected to HolyArrs as %q", me.Name)}, nil
+	msg := fmt.Sprintf("connected to HolyArrs as %q", me.Name)
+	if conn.hasPickRules() {
+		rules, err := client.GetPickRules(ctx)
+		switch {
+		case err == nil:
+			if errs := pickRulesErrors(rules, conn); len(errs) > 0 {
+				return failed(joinFieldErrors(errs))
+			}
+		case holyarrs.StatusCode(err) == http.StatusForbidden:
+			msg += "; the chosen Pick rules could not be checked: listing them needs the manage_library permission"
+		default:
+			return failed("connected, but could not read HolyArrs' Pick rules: " + holyarrs.Describe(err))
+		}
+		if me.Role == "owner" {
+			msg += "; HolyArrs applies its own auto-approval to the owner's requests when its owner auto-approve setting is on, and then ignores the chosen Pick rules: use a dedicated account"
+		}
+	}
+	return &pluginv1.TestConnectionResponse{Ok: true, Message: msg}, nil
 }
 
 // permissionProblems says what the account lacks for the connection's
@@ -462,6 +495,11 @@ func permissionProblems(me *holyarrs.Me, conn Connection) string {
 	if !conn.AutoApprove && me.Role != "owner" && me.Has(holyarrs.PermAutoApprove) {
 		return fmt.Sprintf("auto_approve is off, but the HolyArrs account %q has the auto_approve permission, so HolyArrs would approve its requests anyway; remove that permission or turn auto_approve on", me.Name)
 	}
+	// Chosen Pick rules are sent with the plugin's approval. HolyArrs' own
+	// auto-approval runs first and takes its request settings instead.
+	if conn.hasPickRules() && me.Role != "owner" && me.Has(holyarrs.PermAutoApprove) {
+		return fmt.Sprintf("Pick rules are chosen, but the HolyArrs account %q has the auto_approve permission, so HolyArrs approves its requests itself with its default Pick rules; remove that permission so the plugin approves them", me.Name)
+	}
 	return ""
 }
 
@@ -475,11 +513,17 @@ func (s *Server) ListConfigOptions(ctx context.Context, req *pluginv1.ListConfig
 	}
 	ctx, cancel := lookupContext(ctx)
 	defer cancel()
-	limit, err := holyarrs.New(conn.BaseURL, conn.APIKey).GetLimit(ctx)
-	if err != nil {
-		return &pluginv1.ListConfigOptionsResponse{}, nil
+	client := holyarrs.New(conn.BaseURL, conn.APIKey)
+	out := map[string]*pluginv1.ConfigOptionList{}
+	if limit, err := client.GetLimit(ctx); err == nil {
+		maps.Copy(out, qualityOptions(limit))
 	}
-	return &pluginv1.ListConfigOptionsResponse{OptionsByField: qualityOptions(limit)}, nil
+	// Listing Pick rules needs manage_library; without it the selects keep
+	// their static "HolyArrs default" option.
+	if rules, err := client.GetPickRules(ctx); err == nil {
+		maps.Copy(out, pickRulesOptions(rules))
+	}
+	return &pluginv1.ListConfigOptionsResponse{OptionsByField: out}, nil
 }
 
 // Validate checks the config at save time: field types and quality ids
@@ -498,13 +542,20 @@ func (s *Server) Validate(ctx context.Context, req *pluginv1.ValidateRequest) (*
 	}
 	if baseOK && conn.BaseURL != "" && strings.TrimSpace(conn.APIKey) != "" {
 		lctx, cancel := lookupContext(ctx)
-		limit, err := holyarrs.New(conn.BaseURL, conn.APIKey).GetLimit(lctx)
+		client := holyarrs.New(conn.BaseURL, conn.APIKey)
+		found := map[string]string{}
+		if limit, err := client.GetLimit(lctx); err == nil {
+			maps.Copy(found, qualityErrors(limit, conn))
+		}
+		if conn.hasPickRules() {
+			if rules, err := client.GetPickRules(lctx); err == nil {
+				maps.Copy(found, pickRulesErrors(rules, conn))
+			}
+		}
 		cancel()
-		if err == nil {
-			for k, v := range qualityErrors(limit, conn) {
-				if _, ok := out.FieldErrors[k]; !ok {
-					out.FieldErrors[k] = v
-				}
+		for k, v := range found {
+			if _, ok := out.FieldErrors[k]; !ok {
+				out.FieldErrors[k] = v
 			}
 		}
 	}

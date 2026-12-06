@@ -139,7 +139,7 @@ func TestPlainConflictIsNotInLibrary(t *testing.T) {
 	c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": "this ask was already decided"})
 	})
-	_, err := c.ApproveAsk(context.Background(), 5)
+	_, err := c.ApproveAsk(context.Background(), 5, ApproveBody{})
 	if code, body, _ := ParseError(err); code != 409 || body.InLibrary {
 		t.Fatalf("code=%d body=%+v", code, body)
 	}
@@ -155,7 +155,7 @@ func TestApproveAskPostsAnEmptyObject(t *testing.T) {
 		raw = strings.TrimSpace(string(b))
 		writeJSON(w, 200, map[string]any{"ask": map[string]any{"id": 42, "state": "approved"}})
 	})
-	res, err := c.ApproveAsk(context.Background(), 42)
+	res, err := c.ApproveAsk(context.Background(), 42, ApproveBody{})
 	if err != nil || res.Ask.State != StateApproved {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}

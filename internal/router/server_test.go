@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -647,5 +648,122 @@ func TestFulfillWithoutAnAPIKeyFailsAtOnce(t *testing.T) {
 	}
 	if creates, _, lists := f.counts(); creates != 0 || lists != 0 {
 		t.Fatal("nothing may be sent without a key")
+	}
+}
+
+func TestFulfillApprovesWithTheChosenPickRules(t *testing.T) {
+	f := newFake(t)
+	cfg := map[string]any{"supports_4k": true, "movie_pick_rules": "7", "show_pick_rules": "8"}
+	fulfill(t, movie, []*pluginv1.RequestedQuality{hd, uhd}, f.conn("c1", cfg))
+	fulfill(t, show, []*pluginv1.RequestedQuality{hd}, f.conn("c1", cfg))
+	got := map[string]int64{}
+	for i, id := range f.approves {
+		a := f.find(id)
+		got[a.Kind+"/"+a.Quality] = f.approveRules[i]
+	}
+	// 4K asks keep HolyArrs' 4K rules: nothing is sent for them.
+	want := map[string]int64{"movie/standard": 7, "movie/4k": 0, "show/standard": 8}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("approved with %v, want %v", got, want)
+	}
+}
+
+func TestFulfillDefaultPickRulesSendsNone(t *testing.T) {
+	f := newFake(t)
+	fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", map[string]any{"movie_pick_rules": "default"}))
+	if len(f.approveRules) != 1 || f.approveRules[0] != 0 {
+		t.Fatalf("approveRules = %v", f.approveRules)
+	}
+}
+
+func TestFulfillSaysWhenPickRulesCouldNotApply(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 7, Kind: "movie", TMDBID: "693134", Ref: "tmdb:693134", Quality: "standard",
+		State: holyarrs.StateApproved, TitleID: ptr(int64(1)), Step: &holyarrs.Step{Kind: "searching"}})
+	tg := one(t, fulfill(t, movie, []*pluginv1.RequestedQuality{hd}, f.conn("c1", map[string]any{"movie_pick_rules": "7"})))
+	if tg.Status != "queued" || !strings.Contains(tg.Message, "were not applied") {
+		t.Fatalf("target = %+v", tg)
+	}
+}
+
+func TestCheckStatusRetriesApprovalWithPickRules(t *testing.T) {
+	f := newFake(t)
+	f.addAsk(holyarrs.Ask{ID: 1, Kind: "show", Quality: "standard", State: holyarrs.StateAsked})
+	checkStatus(t, []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "1"}}, f.conn("c1", map[string]any{"show_pick_rules": "8"}))
+	if len(f.approveRules) != 1 || f.approveRules[0] != 8 {
+		t.Fatalf("approveRules = %v", f.approveRules)
+	}
+}
+
+func TestPickRulesOptionsAndChecks(t *testing.T) {
+	f := newFake(t)
+	f.setPerms("ask", "approve", "manage_library")
+	resp, _ := New().ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{Connection: f.conn("c1", nil)})
+	labels := func(field string) (out []string) {
+		for _, o := range resp.OptionsByField[field].GetOptions() {
+			out = append(out, o.Value+"="+o.Label)
+		}
+		return out
+	}
+	if m := strings.Join(labels("movie_pick_rules"), ","); m != "default=HolyArrs default,1=Good everyday,2=4K,7=Remux movies" {
+		t.Fatalf("movie options = %s", m)
+	}
+	if s := strings.Join(labels("show_pick_rules"), ","); s != "default=HolyArrs default,1=Good everyday,2=4K,8=Anime shows" {
+		t.Fatalf("show options = %s", s)
+	}
+	if resp.OptionsByField["hd_quality"] == nil {
+		t.Fatal("quality options are still listed")
+	}
+
+	cases := []struct {
+		cfg  map[string]any
+		ok   bool
+		want string
+	}{
+		{map[string]any{"movie_pick_rules": "7", "show_pick_rules": "8"}, true, "connected"},
+		{map[string]any{"movie_pick_rules": "8"}, false, "not for movies"},
+		{map[string]any{"show_pick_rules": "9"}, false, "not for shows"},
+		{map[string]any{"movie_pick_rules": "99"}, false, "no Pick rules with id 99"},
+	}
+	for _, c := range cases {
+		r, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: f.conn("c1", c.cfg)})
+		if r.Ok != c.ok || !strings.Contains(r.Message, c.want) {
+			t.Fatalf("%v: %+v", c.cfg, r)
+		}
+		v, _ := New().Validate(context.Background(), &pluginv1.ValidateRequest{Connection: f.conn("c1", c.cfg)})
+		if (len(v.FieldErrors) == 0) != c.ok {
+			t.Fatalf("validate %v: %+v", c.cfg, v.FieldErrors)
+		}
+	}
+}
+
+func TestPickRulesWithoutManageLibrary(t *testing.T) {
+	f := newFake(t) // no manage_library
+	resp, _ := New().ListConfigOptions(context.Background(), &pluginv1.ListConfigOptionsRequest{Connection: f.conn("c1", nil)})
+	if resp.OptionsByField["movie_pick_rules"] != nil || resp.OptionsByField["hd_quality"] == nil {
+		t.Fatalf("options = %v", resp.OptionsByField)
+	}
+	r, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: f.conn("c1", map[string]any{"movie_pick_rules": "7"})})
+	if !r.Ok || !strings.Contains(r.Message, "manage_library") {
+		t.Fatalf("test = %+v", r)
+	}
+}
+
+func TestPickRulesNeedThePluginToApprove(t *testing.T) {
+	f := newFake(t)
+	f.setPerms("ask", "approve", "auto_approve", "manage_library")
+	r, _ := New().TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: f.conn("c1", map[string]any{"movie_pick_rules": "7"})})
+	if r.Ok || !strings.Contains(r.Message, "auto_approve permission") {
+		t.Fatalf("auto-approving account: %+v", r)
+	}
+	c := parse(t, map[string]any{"auto_approve": false, "show_pick_rules": "8"})
+	if c.FieldErrors()["show_pick_rules"] == "" {
+		t.Fatal("pick rules with approval off accepted")
+	}
+	if errs := parse(t, map[string]any{"movie_pick_rules": "Remux"}).FieldErrors(); errs["movie_pick_rules"] == "" {
+		t.Fatal("non-numeric pick rules accepted")
+	}
+	if c := parse(t, map[string]any{"movie_pick_rules": 7.0}); c.PickRules["movie"] != 7 {
+		t.Fatalf("numeric config: %+v", c.PickRules)
 	}
 }

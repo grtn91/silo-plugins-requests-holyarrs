@@ -32,6 +32,7 @@ All paths are under the configured base URL. Every call sends `X-Api-Key` and
 | `GET /api/v1/asks?kind=&limit=&offset=` | read | signed in | `routes_asks.go` `listAsks` | reconciling ambiguous outcomes |
 | `GET /api/v1/asks/{id}` | read | signed in | `routes_asks.go` `getAsk` | CheckStatus |
 | `POST /api/v1/asks/{id}/approve` | write | `approve` | `routes_asks.go` `approveAsk`, `approve.go` | approval |
+| `GET /api/v1/pick-rules` | read | `manage_library` | `downloads/routes_pick_rules.go` `listPickRules` | Pick rules options and checks (optional) |
 
 Permissions are from `accounts/scopes.go` (`RoutePerms`), scopes from
 `accounts/scope_routes.go` and `core/webserver/caller.go`.
@@ -83,9 +84,19 @@ approved ask as Failed when `!adding && (title_id == null || problem != "")`
 (`remove.go` `Failed`). 404 means gone, or not visible to an account that
 neither asked nor approves.
 
+### `GET /api/v1/pick-rules`
+
+`{"pick_rules": [{"id", "name", "kinds": ["movie"|"show"|"music"], "preset", "in_use"}]}`.
+Music rules never fit a movie or show (`library.PickRulesFor`).
+
 ### `POST /api/v1/asks/{id}/approve`
 
-Body `{}` (HolyArrs' request settings decide folder and pick rules). Accepts
+Body `{}`, or `{"pick_rules_id": n}` for an HD ask when the connection picks
+Pick rules. HolyArrs applies `pick_rules_id` to main-copy asks only
+(`askedRules`: "on a main copy the approver's own Pick rules win");
+`fourKPlace` overwrites it for 4K asks, and auto-approval at ask time passes
+no options at all. When the copy already exists it is kept and `notice` says
+so. Accepts
 asks in `asked` **and `turned_down`** (`approve.go` `decideAsk`), so the plugin
 only approves asks it saw in `asked`. 409 `ErrNotOpen`: decided first by
 someone else. 503 `ErrNotAddedSlow`: the metadata server was slow; the ask is

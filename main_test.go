@@ -43,6 +43,10 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 			}
 		}
 		switch f.GetKey() {
+		case "movie_pick_rules", "show_pick_rules":
+			if f.GetControl().String() != "ADMIN_FORM_CONTROL_SELECT" || !f.GetDynamicOptions() || f.GetDefaultValue().GetStringValue() != "default" {
+				t.Fatalf("%s: want a dynamic select defaulting to \"default\"", f.GetKey())
+			}
 		case "hd_quality", "fourk_quality":
 			if f.GetControl().String() != "ADMIN_FORM_CONTROL_SELECT" || !f.GetDynamicOptions() {
 				t.Fatalf("%s: want a dynamic select", f.GetKey())
@@ -57,7 +61,7 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 			}
 		}
 	}
-	for _, k := range []string{"supports_4k", "auto_approve", "hd_quality", "fourk_quality"} {
+	for _, k := range []string{"supports_4k", "auto_approve", "hd_quality", "fourk_quality", "movie_pick_rules", "show_pick_rules"} {
 		if !fields[k] {
 			t.Fatalf("admin form is missing %s", k)
 		}

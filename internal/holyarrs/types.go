@@ -178,3 +178,41 @@ func (l *Limit) Line(kind, id string) (QualityChoice, bool) {
 	}
 	return QualityChoice{}, false
 }
+
+// PickRules is one set of HolyArrs Pick rules (downloads.PickRulesView): the
+// quality profile that decides which releases are grabbed. Kinds lists movie,
+// show or music; older presets may list none.
+type PickRules struct {
+	ID     int64    `json:"id"`
+	Name   string   `json:"name"`
+	Kinds  []string `json:"kinds"`
+	Preset bool     `json:"preset"`
+}
+
+// Fits reports whether the rules can be used for an ask kind: never music
+// rules for a movie or show, and rules that name kinds must name this one.
+func (p PickRules) Fits(kind string) bool {
+	if len(p.Kinds) == 0 {
+		return true
+	}
+	for _, k := range p.Kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// pickRulesPage is the GET /api/v1/pick-rules envelope.
+type pickRulesPage struct {
+	PickRules []PickRules `json:"pick_rules"`
+}
+
+// ApproveBody is the POST /api/v1/asks/{id}/approve body. Zero fields are left
+// out, so HolyArrs applies its request settings.
+type ApproveBody struct {
+	PickRulesID int64 `json:"pick_rules_id,omitempty"`
+}
+
+// PermManageLibrary is needed to list Pick rules.
+const PermManageLibrary = "manage_library"

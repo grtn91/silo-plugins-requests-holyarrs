@@ -65,13 +65,14 @@ func (c *Client) GetAsk(ctx context.Context, id int64) (*Ask, error) {
 	return &out, nil
 }
 
-// ApproveAsk approves a waiting ask with HolyArrs' own defaults for library
-// folder and pick rules (the body is {}). HolyArrs also approves a turned-down
-// ask through this route, so callers must only send asks they saw waiting.
-// 409 means someone decided the ask first.
-func (c *Client) ApproveAsk(ctx context.Context, id int64) (*AskResult, error) {
+// ApproveAsk approves a waiting ask. An empty body ({}) takes HolyArrs' request
+// settings for library folder and Pick rules. HolyArrs applies a chosen
+// pick_rules_id to main-copy asks only: a 4K ask always gets the 4K rules.
+// HolyArrs also approves a turned-down ask through this route, so callers
+// must only send asks they saw waiting. 409 means someone decided it first.
+func (c *Client) ApproveAsk(ctx context.Context, id int64, body ApproveBody) (*AskResult, error) {
 	var out AskResult
-	if err := c.c.PostJSON(ctx, "/api/v1/asks/"+strconv.FormatInt(id, 10)+"/approve", struct{}{}, &out); err != nil {
+	if err := c.c.PostJSON(ctx, "/api/v1/asks/"+strconv.FormatInt(id, 10)+"/approve", body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -104,6 +105,16 @@ func (c *Client) ListAsks(ctx context.Context, kind string) ([]Ask, error) {
 		}
 	}
 	return out, nil
+}
+
+// GetPickRules lists HolyArrs' Pick rules. It needs the manage_library
+// permission; without it HolyArrs answers 403.
+func (c *Client) GetPickRules(ctx context.Context) ([]PickRules, error) {
+	var out pickRulesPage
+	if err := c.c.GetJSON(ctx, "/api/v1/pick-rules", &out); err != nil {
+		return nil, err
+	}
+	return out.PickRules, nil
 }
 
 // Match describes the ask a Silo target stands for.

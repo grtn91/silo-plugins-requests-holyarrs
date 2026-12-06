@@ -27,11 +27,13 @@ Silo ──request_router.v1──▶ this plugin ──HTTP / X-Api-Key──�
    | `ask` | submitting requests (always) |
    | `approve` | approving requests in HolyArrs (when *Approve requests in HolyArrs* is on, the default) |
    | `ask_four_k` | 4K requests (when *This HolyArrs handles 4K requests* is on) |
+   | `manage_library` | optional: listing Pick rules for the Pick rules selects |
 
    `auto_approve` / `auto_approve_four_k` are optional: with them HolyArrs
-   approves the request itself while creating it, saving one call. Leave
-   `settings`, `manage_library` and admin rights off; the plugin does not use
-   them.
+   approves the request itself while creating it, saving one call — but then
+   HolyArrs uses its default Pick rules, so leave `auto_approve` off if you
+   choose Pick rules below. Leave `settings` and admin rights off; the plugin
+   does not use them.
 
 2. **API key.** As that account, create an API key with the **read** and
    **write** scopes only. Scopes limit which routes a key reaches; the
@@ -50,6 +52,33 @@ Silo ──request_router.v1──▶ this plugin ──HTTP / X-Api-Key──�
 | `supports_4k` | switch | off | Send 2160p requests to this connection. Off: 4K is never sent here, and never downgraded to HD. |
 | `hd_quality` | select | `standard` | The HolyArrs quality line HD (1080p) requests are asked in. |
 | `fourk_quality` | select | `4k` | The HolyArrs quality line 4K (2160p) requests are asked in. Only lines HolyArrs keeps as a copy of their own (4K, or an owner line marked so) are offered. |
+| `movie_pick_rules` | select | `default` | The HolyArrs Pick rules (quality profile) HD movie requests are approved with. `default` keeps HolyArrs' request settings. |
+| `show_pick_rules` | select | `default` | The same for HD series requests. |
+
+### Pick rules (quality profiles)
+
+The two Pick rules selects list HolyArrs' Pick rules for movies and for
+series (`GET /api/v1/pick-rules`, which needs the `manage_library`
+permission; without it the selects only offer *HolyArrs default*). The plugin
+sends the choice as `pick_rules_id` when it approves an HD request. Because of
+how HolyArrs approves:
+
+- It applies only when **the plugin** approves the request, so
+  `auto_approve` must be on and the HolyArrs account must **not** have the
+  `auto_approve` permission (HolyArrs' own auto-approval uses its defaults).
+  Save and **Test** refuse such configurations; an owner key gets a warning.
+- **4K requests always use HolyArrs' 4K Pick rules**; HolyArrs ignores a
+  choice for them. For a different 4K profile, add a quality in HolyArrs'
+  request settings that is kept as its own copy and has those Pick rules,
+  then pick it as `fourk_quality`. The same works for HD (`hd_quality`), and
+  then holds even with HolyArrs' auto-approval.
+- A request that HolyArrs had already approved (an existing request was
+  joined) keeps the rules it was approved with; the target's message says so.
+- If the title already has that copy, HolyArrs keeps it and says so; the
+  message is passed on.
+
+Silo request routes can override the selects per rule, e.g. Remux rules for
+one routing rule's movies.
 
 The quality selects list the lines the API key's account may ask for
 (`GET /api/v1/asks/limit`). A line the account may use only for movies or only
@@ -158,9 +187,9 @@ turned-down ask, and read at most 2,000 asks.
   HolyArrs' per-person attribution (`via_plugin`, `X-Holyarrs-For-User`) is
   only available to plugins HolyArrs itself runs, with tokens it issues in
   memory; an outside service cannot use it.
-- **No library folder or pick-rule choice.** Approval uses HolyArrs' request
-  settings. HolyArrs' own auto-approval ignores per-request folder and
-  pick-rule choices, so the plugin does not offer settings it could not honor.
+- **No library folder choice, and no Pick rules choice for 4K.** HolyArrs
+  ignores per-request Pick rules for 4K asks and in its own auto-approval
+  (see *Pick rules* above); folders are left to HolyArrs' request settings.
 - **Titles HolyArrs already manages without an ask.** When HolyArrs has the
   title in its library and is getting it, but no request tracks it, there is
   no id to poll. The target stays queued without an id; Silo's library

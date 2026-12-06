@@ -32,8 +32,11 @@ type fake struct {
 	nextID   int64
 	creates  []holyarrs.AskBody
 	approves []int64
-	lists    int
-	getMe    int
+	// approveRules is the pick_rules_id each approval was sent with.
+	approveRules []int64
+	pickRules    []map[string]any
+	lists        int
+	getMe        int
 	// inLibrary makes a create for that ref answer the in-library 409.
 	inLibrary map[string]map[string]any
 	// Hooks replace the default behaviour of a route when set.
@@ -53,6 +56,13 @@ func newFake(t *testing.T) *fake {
 			"show":  []map[string]any{{"id": "standard", "name": "HD", "extra": false}, {"id": "4k", "name": "", "extra": true}},
 		}},
 		inLibrary: map[string]map[string]any{},
+		pickRules: []map[string]any{
+			{"id": 1, "name": "Good everyday", "kinds": []string{"movie", "show"}, "preset": true},
+			{"id": 2, "name": "4K", "kinds": []string{"movie", "show"}, "preset": true},
+			{"id": 7, "name": "Remux movies", "kinds": []string{"movie"}},
+			{"id": 8, "name": "Anime shows", "kinds": []string{"show"}},
+			{"id": 9, "name": "Lossless", "kinds": []string{"music"}},
+		},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -91,6 +101,12 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && path == "/api/v1/auth/me":
 		f.getMe++
 		reply(w, 200, f.me)
+	case r.Method == "GET" && path == "/api/v1/pick-rules":
+		if !f.has("manage_library") {
+			reply(w, 403, map[string]string{"error": "that person may not do this"})
+			return
+		}
+		reply(w, 200, map[string]any{"pick_rules": f.pickRules})
 	case r.Method == "GET" && path == "/api/v1/asks/limit":
 		reply(w, 200, f.limit)
 	case r.Method == "GET" && path == "/api/v1/asks":
@@ -113,6 +129,9 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && strings.HasSuffix(path, "/approve"):
 		id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/asks/"), "/approve"), 10, 64)
 		f.approves = append(f.approves, id)
+		var body holyarrs.ApproveBody
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.approveRules = append(f.approveRules, body.PickRulesID)
 		if f.onApprove != nil && f.onApprove(w, id) {
 			return
 		}

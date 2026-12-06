@@ -16,9 +16,10 @@ Plugin `silo.requests.holyarrs` 0.1.0 — capability `holyarrs`
 
 Phase 2 status: quality selects are dynamic (`/asks/limit`) and validated at
 save and test time, and like every plugin_config field they can be overridden
-per Silo route. Library folder and pick-rule selection is not exposed: HolyArrs'
-own auto-approval ignores per-request choices, so the plugin could not honor
-them reliably.
+per Silo route. Pick rules (quality profiles) can be chosen per kind for HD
+requests (`movie_pick_rules`, `show_pick_rules`, from `/pick-rules`) and are
+sent on the plugin's approval. Not exposed: Pick rules for 4K (HolyArrs
+overwrites them; use a 4K quality line with its own rules) and library folders.
 
 ## Reference commits
 
@@ -63,7 +64,11 @@ them reliably.
     an unreachable connection is skipped for the rest of a status pass.
 11. **Least privilege.** No `settings`, `manage_library` or admin scope is
     needed. `/settings/asks` and `/downloads` are not called.
-12. **Messages are sanitized.** Only HolyArrs' JSON `error` field (one line,
+12. **Pick rules only where HolyArrs honors them.** HD asks the plugin
+    approves itself; configurations where HolyArrs would silently ignore them
+    (approval off, an account that auto-approves) are refused, and a request
+    already approved elsewhere says the rules were not applied.
+13. **Messages are sanitized.** Only HolyArrs' JSON `error` field (one line,
     ≤ 300 characters) or fixed text reaches Silo; `step.text` never does.
 
 ## Definition of done — MVP

@@ -3,7 +3,9 @@ package router
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"strconv"
 	"strings"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -17,7 +19,23 @@ const (
 	keyAutoApprove  = "auto_approve"
 	keyHDQuality    = "hd_quality"
 	keyFourKQuality = "fourk_quality"
+	// Pick rules for HD (main-copy) asks, per ask kind. HolyArrs ignores a
+	// Pick rules choice for 4K asks, so there is no 4K field.
+	keyMoviePickRules = "movie_pick_rules"
+	keyShowPickRules  = "show_pick_rules"
 )
+
+// pickRulesDefault is the select value for "HolyArrs default": approve with
+// no pick_rules_id, so HolyArrs applies its request settings. It is not empty
+// because Silo's route editor cannot show a select option whose value is
+// empty.
+const pickRulesDefault = "default"
+
+// pickRulesFields maps each Pick rules key to the ask kind it serves.
+var pickRulesFields = []struct{ key, kind string }{
+	{keyMoviePickRules, holyarrs.KindMovie},
+	{keyShowPickRules, holyarrs.KindShow},
+}
 
 // Connection is the per-call HolyArrs connection: base URL and API key (host
 // chrome) plus the plugin_config fields. A Silo request route can override
@@ -34,6 +52,9 @@ type Connection struct {
 	// 4K targets are asked in.
 	HDQuality    string
 	FourKQuality string
+	// PickRules holds the Pick rules id HD asks of each kind are approved
+	// with; 0 (or absent) leaves HolyArrs' request settings.
+	PickRules map[string]int64
 
 	// fieldErrs holds config values that are present but malformed.
 	fieldErrs map[string]string
@@ -50,6 +71,7 @@ func connectionFromRouter(c *pluginv1.RouterConnection) Connection {
 		AutoApprove:  true,
 		HDQuality:    holyarrs.QualityStandard,
 		FourKQuality: holyarrs.QualityFourK,
+		PickRules:    map[string]int64{},
 		fieldErrs:    map[string]string{},
 	}
 	cfg := c.GetConfig()
@@ -61,7 +83,46 @@ func connectionFromRouter(c *pluginv1.RouterConnection) Connection {
 	conn.AutoApprove = boolField(m, keyAutoApprove, true, conn.fieldErrs)
 	conn.HDQuality = qualityField(m, keyHDQuality, holyarrs.QualityStandard, conn.fieldErrs)
 	conn.FourKQuality = qualityField(m, keyFourKQuality, holyarrs.QualityFourK, conn.fieldErrs)
+	for _, f := range pickRulesFields {
+		if id := pickRulesField(m, f.key, conn.fieldErrs); id > 0 {
+			conn.PickRules[f.kind] = id
+		}
+	}
 	return conn
+}
+
+// pickRulesField reads a Pick rules select: "default", empty or absent is 0;
+// otherwise a positive id. The admin form stores select values as strings; a
+// number is accepted for configs written through the API.
+func pickRulesField(m map[string]any, key string, errs map[string]string) int64 {
+	switch v := m[key].(type) {
+	case nil:
+		return 0
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" || strings.EqualFold(s, pickRulesDefault) {
+			return 0
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	case float64:
+		if v > 0 && v == math.Trunc(v) && v <= math.MaxInt32 {
+			return int64(v)
+		}
+	}
+	errs[key] = fmt.Sprintf("%s must be %q or a HolyArrs Pick rules id", key, pickRulesDefault)
+	return 0
+}
+
+// PickRulesFor returns the Pick rules an ask is approved with: the
+// connection's choice for the ask's kind, for asks on the main copy only. 4K
+// asks, and asks in the connection's 4K line, keep HolyArrs' 4K rules.
+func (c Connection) PickRulesFor(a *holyarrs.Ask) int64 {
+	if a.FourK || (c.Supports4K && a.Quality == c.FourKQuality) {
+		return 0
+	}
+	return c.PickRules[a.Kind]
 }
 
 // boolField reads a switch. The admin form stores booleans; "true"/"false"
@@ -149,6 +210,13 @@ func (c Connection) FieldErrors() map[string]string {
 	}
 	if _, bad := out[keyFourKQuality]; !bad && c.Supports4K && c.FourKQuality == c.HDQuality {
 		out[keyFourKQuality] = "fourk_quality must differ from hd_quality"
+	}
+	if !c.AutoApprove {
+		for _, f := range pickRulesFields {
+			if _, bad := out[f.key]; !bad && c.PickRules[f.kind] > 0 {
+				out[f.key] = f.key + " is applied when the plugin approves the request; turn on auto_approve or set it to HolyArrs default"
+			}
+		}
 	}
 	return out
 }
